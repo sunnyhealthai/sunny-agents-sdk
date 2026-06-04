@@ -99,6 +99,24 @@ const chat = createSunnyChat({
 
 `authUpgradeProfileSync` can also be an async provider: `async () => ({ user_profile: {...} })`.
 
+### Referencing plans by alias
+
+Each insurance entry must reference a plan with **exactly one** of `partner_plan_id`
+(the plan's UUID) or `plan_alias` (a developer-defined alias configured for your partner).
+Aliases let you use a stable, human-readable identifier instead of managing raw UUIDs, and
+are resolved at runtime, scoped to your connection's partner:
+
+```ts
+insurances: [{
+  plan_alias: "gold-ppo-2024", // instead of partner_plan_id
+  member_id: "M123456",
+  group_id: "G789",
+}],
+```
+
+Alias resolution requires `partnerIdentifier` on the connection. Contact your Sunny
+integration owner (or use the partner dashboard) to view loaded plans and manage aliases.
+
 #### Switching Auth Type at Runtime
 
 The returned instance includes `setAuthType()` for switching authentication at runtime:

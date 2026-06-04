@@ -291,9 +291,14 @@ export interface AuthUpgradeAddress {
 /**
  * Optional insurance for auth.upgrade. Backend resolves via enterprise.partner_plans.
  * Requires partner_identifier on SDK connection.
+ *
+ * Provide exactly one of `partner_plan_id` (the plan's UUID) or `plan_alias`
+ * (a developer-defined alias configured for your partner). Aliases are resolved
+ * at runtime, scoped to the connection's partner.
  */
 export interface AuthUpgradeInsurance {
-  partner_plan_id: string; // UUID
+  partner_plan_id?: string; // UUID — provide this OR plan_alias
+  plan_alias?: string; // developer-defined alias — provide this OR partner_plan_id
   member_id: string;
   group_id: string;
 }
