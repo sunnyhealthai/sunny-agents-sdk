@@ -1,11 +1,20 @@
+import { AsYouType, getCountries, getCountryCallingCode, getExampleNumber, parsePhoneNumberFromString } from 'libphonenumber-js/min';
+import examples from 'libphonenumber-js/examples.mobile.json';
+import type { CountryCode } from 'libphonenumber-js/min';
 import { SunnyAgentsClient } from '../client/SunnyAgentsClient';
 import type { LLMWebSocketManager } from '../client/llmWebSocket';
 import type { PasswordlessAuthManager } from '../client/passwordlessAuth';
 import type {
   AuthUpgradeProfileSyncData,
   DoctorProfileArtifact,
+  LocationDetailArtifact,
+  LocationGroup,
+  LocationSearchResultsArtifact,
+  NestedProvider,
+  ProviderNameSearchResultsArtifact,
   ProviderResult,
   ProviderSearchResultsArtifact,
+  SchedulingProgressArtifact,
   SdkAuthType,
   SunnyAgentMessage,
   SunnyAgentMessageItem,
@@ -75,6 +84,16 @@ export interface VanillaChatOptions {
    * When provided, verification flow tags in messages will render a passwordless login form.
    */
   passwordlessAuth?: PasswordlessAuthManager;
+  /**
+   * Optional values used to pre-fill the verification flow inputs. Useful when the host
+   * has already collected an email or phone earlier in the flow and wants to save the user
+   * from re-typing. The phone value should be digits only (region code is selected via the
+   * country dropdown).
+   */
+  verificationPrefill?: {
+    email?: string;
+    phone?: string;
+  };
 }
 
 export interface VanillaChatInstance {
@@ -107,6 +126,10 @@ const DOCTOR_PROFILE_START = '{doctor_profile}';
 const DOCTOR_PROFILE_END = '{/doctor_profile}';
 const VERIFICATION_FLOW_START = '{verification_flow}';
 const VERIFICATION_FLOW_END = '{/verification_flow}';
+const SCHEDULING_PROGRESS_START = '{scheduling_progress}';
+const SCHEDULING_PROGRESS_END = '{/scheduling_progress}';
+const EMAIL_CONFIRM_START = '{email_confirm}';
+const EMAIL_CONFIRM_END = '{/email_confirm}';
 
 function escapeHtml(value: string): string {
   return value
@@ -126,272 +149,455 @@ function normalizePromptSuggestions(
       : {
           label: suggestion.label,
           prompt: suggestion.prompt ?? suggestion.label,
+          emphasis: suggestion.emphasis,
+          requiresAuth: suggestion.requiresAuth,
         },
   );
 }
 
-/** Complete E.164 country calling codes for phone region dropdown. Sorted numerically, US first. */
-const COUNTRY_CODES: { code: string; label: string }[] = [
-  { code: '1', label: '+1 United States' },
-  { code: '1', label: '+1 Canada' },
-  { code: '1', label: '+1 Bahamas' },
-  { code: '1', label: '+1 Barbados' },
-  { code: '1', label: '+1 Anguilla' },
-  { code: '1', label: '+1 Antigua and Barbuda' },
-  { code: '1', label: '+1 British Virgin Islands' },
-  { code: '1', label: '+1 Cayman Islands' },
-  { code: '1', label: '+1 Bermuda' },
-  { code: '1', label: '+1 Dominica' },
-  { code: '1', label: '+1 Dominican Republic' },
-  { code: '1', label: '+1 Grenada' },
-  { code: '1', label: '+1 Jamaica' },
-  { code: '1', label: '+1 Montserrat' },
-  { code: '1', label: '+1 Northern Mariana Islands' },
-  { code: '1', label: '+1 Puerto Rico' },
-  { code: '1', label: '+1 Saint Kitts and Nevis' },
-  { code: '1', label: '+1 Saint Lucia' },
-  { code: '1', label: '+1 Saint Vincent and the Grenadines' },
-  { code: '1', label: '+1 Sint Maarten' },
-  { code: '1', label: '+1 Trinidad and Tobago' },
-  { code: '1', label: '+1 Turks and Caicos Islands' },
-  { code: '1', label: '+1 US Virgin Islands' },
-  { code: '1', label: '+1 American Samoa' },
-  { code: '1', label: '+1 Guam' },
-  { code: '7', label: '+7 Russia' },
-  { code: '7', label: '+7 Kazakhstan' },
-  { code: '20', label: '+20 Egypt' },
-  { code: '211', label: '+211 South Sudan' },
-  { code: '212', label: '+212 Morocco' },
-  { code: '212', label: '+212 Western Sahara' },
-  { code: '213', label: '+213 Algeria' },
-  { code: '216', label: '+216 Tunisia' },
-  { code: '218', label: '+218 Libya' },
-  { code: '220', label: '+220 Gambia' },
-  { code: '221', label: '+221 Senegal' },
-  { code: '222', label: '+222 Mauritania' },
-  { code: '223', label: '+223 Mali' },
-  { code: '224', label: '+224 Guinea' },
-  { code: '225', label: '+225 Ivory Coast' },
-  { code: '226', label: '+226 Burkina Faso' },
-  { code: '227', label: '+227 Niger' },
-  { code: '228', label: '+228 Togo' },
-  { code: '229', label: '+229 Benin' },
-  { code: '230', label: '+230 Mauritius' },
-  { code: '231', label: '+231 Liberia' },
-  { code: '232', label: '+232 Sierra Leone' },
-  { code: '233', label: '+233 Ghana' },
-  { code: '234', label: '+234 Nigeria' },
-  { code: '235', label: '+235 Chad' },
-  { code: '236', label: '+236 Central African Republic' },
-  { code: '237', label: '+237 Cameroon' },
-  { code: '238', label: '+238 Cape Verde' },
-  { code: '239', label: '+239 São Tomé and Príncipe' },
-  { code: '240', label: '+240 Equatorial Guinea' },
-  { code: '241', label: '+241 Gabon' },
-  { code: '242', label: '+242 Republic of the Congo' },
-  { code: '243', label: '+243 Democratic Republic of the Congo' },
-  { code: '244', label: '+244 Angola' },
-  { code: '245', label: '+245 Guinea-Bissau' },
-  { code: '246', label: '+246 British Indian Ocean Territory' },
-  { code: '247', label: '+247 Ascension Island' },
-  { code: '248', label: '+248 Seychelles' },
-  { code: '249', label: '+249 Sudan' },
-  { code: '250', label: '+250 Rwanda' },
-  { code: '251', label: '+251 Ethiopia' },
-  { code: '252', label: '+252 Somalia' },
-  { code: '253', label: '+253 Djibouti' },
-  { code: '254', label: '+254 Kenya' },
-  { code: '255', label: '+255 Tanzania' },
-  { code: '256', label: '+256 Uganda' },
-  { code: '257', label: '+257 Burundi' },
-  { code: '258', label: '+258 Mozambique' },
-  { code: '260', label: '+260 Zambia' },
-  { code: '261', label: '+261 Madagascar' },
-  { code: '262', label: '+262 Réunion' },
-  { code: '262', label: '+262 Mayotte' },
-  { code: '263', label: '+263 Zimbabwe' },
-  { code: '264', label: '+264 Namibia' },
-  { code: '265', label: '+265 Malawi' },
-  { code: '266', label: '+266 Lesotho' },
-  { code: '267', label: '+267 Botswana' },
-  { code: '268', label: '+268 Eswatini' },
-  { code: '269', label: '+269 Comoros' },
-  { code: '290', label: '+290 Saint Helena' },
-  { code: '290', label: '+290 Tristan da Cunha' },
-  { code: '291', label: '+291 Eritrea' },
-  { code: '297', label: '+297 Aruba' },
-  { code: '298', label: '+298 Faroe Islands' },
-  { code: '299', label: '+299 Greenland' },
-  { code: '30', label: '+30 Greece' },
-  { code: '31', label: '+31 Netherlands' },
-  { code: '32', label: '+32 Belgium' },
-  { code: '33', label: '+33 France' },
-  { code: '34', label: '+34 Spain' },
-  { code: '36', label: '+36 Hungary' },
-  { code: '39', label: '+39 Italy' },
-  { code: '39', label: '+39 Vatican City' },
-  { code: '350', label: '+350 Gibraltar' },
-  { code: '351', label: '+351 Portugal' },
-  { code: '352', label: '+352 Luxembourg' },
-  { code: '353', label: '+353 Ireland' },
-  { code: '354', label: '+354 Iceland' },
-  { code: '355', label: '+355 Albania' },
-  { code: '356', label: '+356 Malta' },
-  { code: '357', label: '+357 Cyprus' },
-  { code: '358', label: '+358 Finland' },
-  { code: '358', label: '+358 Åland Islands' },
-  { code: '359', label: '+359 Bulgaria' },
-  { code: '370', label: '+370 Lithuania' },
-  { code: '371', label: '+371 Latvia' },
-  { code: '372', label: '+372 Estonia' },
-  { code: '373', label: '+373 Moldova' },
-  { code: '374', label: '+374 Armenia' },
-  { code: '375', label: '+375 Belarus' },
-  { code: '376', label: '+376 Andorra' },
-  { code: '377', label: '+377 Monaco' },
-  { code: '378', label: '+378 San Marino' },
-  { code: '379', label: '+379 Vatican City' },
-  { code: '380', label: '+380 Ukraine' },
-  { code: '381', label: '+381 Serbia' },
-  { code: '382', label: '+382 Montenegro' },
-  { code: '383', label: '+383 Kosovo' },
-  { code: '385', label: '+385 Croatia' },
-  { code: '386', label: '+386 Slovenia' },
-  { code: '387', label: '+387 Bosnia and Herzegovina' },
-  { code: '389', label: '+389 North Macedonia' },
-  { code: '40', label: '+40 Romania' },
-  { code: '41', label: '+41 Switzerland' },
-  { code: '43', label: '+43 Austria' },
-  { code: '44', label: '+44 United Kingdom' },
-  { code: '44', label: '+44 Guernsey' },
-  { code: '44', label: '+44 Isle of Man' },
-  { code: '44', label: '+44 Jersey' },
-  { code: '45', label: '+45 Denmark' },
-  { code: '46', label: '+46 Sweden' },
-  { code: '47', label: '+47 Norway' },
-  { code: '47', label: '+47 Svalbard and Jan Mayen' },
-  { code: '48', label: '+48 Poland' },
-  { code: '49', label: '+49 Germany' },
-  { code: '420', label: '+420 Czech Republic' },
-  { code: '421', label: '+421 Slovakia' },
-  { code: '423', label: '+423 Liechtenstein' },
-  { code: '500', label: '+500 Falkland Islands' },
-  { code: '500', label: '+500 South Georgia and the South Sandwich Islands' },
-  { code: '501', label: '+501 Belize' },
-  { code: '502', label: '+502 Guatemala' },
-  { code: '503', label: '+503 El Salvador' },
-  { code: '504', label: '+504 Honduras' },
-  { code: '505', label: '+505 Nicaragua' },
-  { code: '506', label: '+506 Costa Rica' },
-  { code: '507', label: '+507 Panama' },
-  { code: '508', label: '+508 Saint Pierre and Miquelon' },
-  { code: '509', label: '+509 Haiti' },
-  { code: '51', label: '+51 Peru' },
-  { code: '52', label: '+52 Mexico' },
-  { code: '53', label: '+53 Cuba' },
-  { code: '54', label: '+54 Argentina' },
-  { code: '55', label: '+55 Brazil' },
-  { code: '56', label: '+56 Chile' },
-  { code: '57', label: '+57 Colombia' },
-  { code: '58', label: '+58 Venezuela' },
-  { code: '590', label: '+590 Guadeloupe' },
-  { code: '590', label: '+590 Saint Barthélemy' },
-  { code: '590', label: '+590 Saint Martin' },
-  { code: '591', label: '+591 Bolivia' },
-  { code: '592', label: '+592 Guyana' },
-  { code: '593', label: '+593 Ecuador' },
-  { code: '594', label: '+594 French Guiana' },
-  { code: '595', label: '+595 Paraguay' },
-  { code: '596', label: '+596 Martinique' },
-  { code: '597', label: '+597 Suriname' },
-  { code: '598', label: '+598 Uruguay' },
-  { code: '599', label: '+599 Caribbean Netherlands' },
-  { code: '599', label: '+599 Curaçao' },
-  { code: '60', label: '+60 Malaysia' },
-  { code: '61', label: '+61 Australia' },
-  { code: '61', label: '+61 Christmas Island' },
-  { code: '61', label: '+61 Cocos Islands' },
-  { code: '62', label: '+62 Indonesia' },
-  { code: '63', label: '+63 Philippines' },
-  { code: '64', label: '+64 New Zealand' },
-  { code: '64', label: '+64 Pitcairn Islands' },
-  { code: '65', label: '+65 Singapore' },
-  { code: '66', label: '+66 Thailand' },
-  { code: '670', label: '+670 Timor-Leste' },
-  { code: '672', label: '+672 Norfolk Island' },
-  { code: '672', label: '+672 Australian Antarctic Territory' },
-  { code: '673', label: '+673 Brunei' },
-  { code: '674', label: '+674 Nauru' },
-  { code: '675', label: '+675 Papua New Guinea' },
-  { code: '676', label: '+676 Tonga' },
-  { code: '677', label: '+677 Solomon Islands' },
-  { code: '678', label: '+678 Vanuatu' },
-  { code: '679', label: '+679 Fiji' },
-  { code: '680', label: '+680 Palau' },
-  { code: '681', label: '+681 Wallis and Futuna' },
-  { code: '682', label: '+682 Cook Islands' },
-  { code: '683', label: '+683 Niue' },
-  { code: '685', label: '+685 Samoa' },
-  { code: '686', label: '+686 Kiribati' },
-  { code: '687', label: '+687 New Caledonia' },
-  { code: '688', label: '+688 Tuvalu' },
-  { code: '689', label: '+689 French Polynesia' },
-  { code: '690', label: '+690 Tokelau' },
-  { code: '691', label: '+691 Micronesia' },
-  { code: '692', label: '+692 Marshall Islands' },
-  { code: '81', label: '+81 Japan' },
-  { code: '82', label: '+82 South Korea' },
-  { code: '84', label: '+84 Vietnam' },
-  { code: '850', label: '+850 North Korea' },
-  { code: '852', label: '+852 Hong Kong' },
-  { code: '853', label: '+853 Macau' },
-  { code: '855', label: '+855 Cambodia' },
-  { code: '856', label: '+856 Laos' },
-  { code: '86', label: '+86 China' },
-  { code: '90', label: '+90 Turkey' },
-  { code: '90', label: '+90 Northern Cyprus' },
-  { code: '91', label: '+91 India' },
-  { code: '92', label: '+92 Pakistan' },
-  { code: '93', label: '+93 Afghanistan' },
-  { code: '94', label: '+94 Sri Lanka' },
-  { code: '95', label: '+95 Myanmar' },
-  { code: '880', label: '+880 Bangladesh' },
-  { code: '960', label: '+960 Maldives' },
-  { code: '961', label: '+961 Lebanon' },
-  { code: '962', label: '+962 Jordan' },
-  { code: '963', label: '+963 Syria' },
-  { code: '964', label: '+964 Iraq' },
-  { code: '965', label: '+965 Kuwait' },
-  { code: '966', label: '+966 Saudi Arabia' },
-  { code: '967', label: '+967 Yemen' },
-  { code: '968', label: '+968 Oman' },
-  { code: '886', label: '+886 Taiwan' },
-  { code: '970', label: '+970 Palestine' },
-  { code: '971', label: '+971 United Arab Emirates' },
-  { code: '972', label: '+972 Israel' },
-  { code: '973', label: '+973 Bahrain' },
-  { code: '974', label: '+974 Qatar' },
-  { code: '975', label: '+975 Bhutan' },
-  { code: '976', label: '+976 Mongolia' },
-  { code: '977', label: '+977 Nepal' },
-  { code: '98', label: '+98 Iran' },
-  { code: '992', label: '+992 Tajikistan' },
-  { code: '993', label: '+993 Turkmenistan' },
-  { code: '994', label: '+994 Azerbaijan' },
-  { code: '995', label: '+995 Georgia' },
-  { code: '996', label: '+996 Kyrgyzstan' },
-  { code: '998', label: '+998 Uzbekistan' },
-];
+/**
+ * Country list built from libphonenumber-js. Each entry has the ISO-2 code,
+ * the flag emoji (computed from the ISO-2 regional-indicator codepoints), a
+ * localized display name (via Intl.DisplayNames with an "en" fallback for
+ * older browsers), and the E.164 calling code. Sorted alphabetically by name
+ * with United States pinned to the top.
+ */
+export interface CountryEntry {
+  iso: CountryCode;
+  flag: string;
+  name: string;
+  code: string;
+}
 
-// Sort numerically by code, with United States first
-COUNTRY_CODES.sort((a, b) => {
-  const numA = parseInt(a.code, 10);
-  const numB = parseInt(b.code, 10);
-  if (numA !== numB) return numA - numB;
-  if (a.label.includes('United States')) return -1;
-  if (b.label.includes('United States')) return 1;
-  return a.label.localeCompare(b.label);
-});
+function isoToFlag(iso: string): string {
+  return [...iso.toUpperCase()]
+    .map((ch) => String.fromCodePoint(0x1f1e6 + ch.charCodeAt(0) - 65))
+    .join('');
+}
+
+const COUNTRY_LIST: CountryEntry[] = (() => {
+  let displayNames: { of: (iso: string) => string | undefined } | null = null;
+  try {
+    displayNames = new (Intl as any).DisplayNames(['en'], { type: 'region' });
+  } catch {
+    displayNames = null;
+  }
+  const entries: CountryEntry[] = getCountries().map((iso) => ({
+    iso,
+    flag: isoToFlag(iso),
+    name: displayNames?.of(iso) ?? iso,
+    code: getCountryCallingCode(iso),
+  }));
+  entries.sort((a, b) => {
+    if (a.iso === 'US') return -1;
+    if (b.iso === 'US') return 1;
+    return a.name.localeCompare(b.name);
+  });
+  return entries;
+})();
+
+const COUNTRY_BY_ISO: Map<CountryCode, CountryEntry> = new Map(
+  COUNTRY_LIST.map((entry) => [entry.iso, entry]),
+);
+
+interface CountryPicker {
+  el: HTMLElement;
+  getIso(): CountryCode;
+  getCode(): string;
+  setIso(iso: CountryCode): void;
+  setDisabled(disabled: boolean): void;
+  onChange(handler: (iso: CountryCode) => void): void;
+}
+
+/**
+ * Custom country dropdown. Closed state shows only the flag emoji + chevron.
+ * Open popover shows "🇺🇸 United States (+1)" rows with a search filter.
+ * Keyboard: ArrowUp/Down navigate, Enter selects, Escape closes.
+ */
+function createCountryPicker(initialIso: CountryCode = 'US'): CountryPicker {
+  let currentIso: CountryCode = COUNTRY_BY_ISO.has(initialIso) ? initialIso : 'US';
+  let isOpen = false;
+  let disabled = false;
+  let changeHandler: ((iso: CountryCode) => void) | null = null;
+  let focusedIndex = -1;
+  let filtered: CountryEntry[] = COUNTRY_LIST.slice();
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'sunny-country-picker';
+
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'sunny-country-picker__button';
+  button.setAttribute('aria-haspopup', 'listbox');
+  button.setAttribute('aria-expanded', 'false');
+  button.setAttribute('aria-label', 'Country or region');
+
+  const flagEl = document.createElement('span');
+  flagEl.className = 'sunny-country-picker__flag';
+  flagEl.setAttribute('aria-hidden', 'true');
+  const chevronEl = document.createElement('span');
+  chevronEl.className = 'sunny-country-picker__chevron';
+  chevronEl.setAttribute('aria-hidden', 'true');
+  chevronEl.textContent = '▾';
+  button.appendChild(flagEl);
+  button.appendChild(chevronEl);
+
+  const popover = document.createElement('div');
+  popover.className = 'sunny-country-picker__popover';
+  popover.setAttribute('role', 'listbox');
+  popover.hidden = true;
+
+  const searchInput = document.createElement('input');
+  searchInput.type = 'text';
+  searchInput.className = 'sunny-country-picker__search';
+  searchInput.placeholder = 'Search country';
+  searchInput.setAttribute('aria-label', 'Search country');
+  searchInput.autocomplete = 'off';
+
+  const listEl = document.createElement('div');
+  listEl.className = 'sunny-country-picker__list';
+
+  popover.appendChild(searchInput);
+  popover.appendChild(listEl);
+  wrapper.appendChild(button);
+  wrapper.appendChild(popover);
+
+  const renderButton = () => {
+    const entry = COUNTRY_BY_ISO.get(currentIso);
+    flagEl.textContent = entry?.flag ?? '🌐';
+    button.setAttribute('aria-label', entry ? `Country or region: ${entry.name}` : 'Country or region');
+  };
+
+  const renderList = () => {
+    listEl.innerHTML = '';
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sunny-country-picker__empty';
+      empty.textContent = 'No matches';
+      listEl.appendChild(empty);
+      return;
+    }
+    filtered.forEach((entry, i) => {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'sunny-country-picker__row';
+      row.dataset.iso = entry.iso;
+      row.setAttribute('role', 'option');
+      if (entry.iso === currentIso) {
+        row.classList.add('sunny-country-picker__row--selected');
+        row.setAttribute('aria-selected', 'true');
+      }
+      if (i === focusedIndex) {
+        row.classList.add('sunny-country-picker__row--focused');
+      }
+      const flag = document.createElement('span');
+      flag.className = 'sunny-country-picker__row-flag';
+      flag.textContent = entry.flag;
+      flag.setAttribute('aria-hidden', 'true');
+      const name = document.createElement('span');
+      name.className = 'sunny-country-picker__row-name';
+      name.textContent = entry.name;
+      const code = document.createElement('span');
+      code.className = 'sunny-country-picker__row-code';
+      code.textContent = `(+${entry.code})`;
+      row.appendChild(flag);
+      row.appendChild(name);
+      row.appendChild(code);
+      row.addEventListener('click', (e) => {
+        e.preventDefault();
+        select(entry.iso);
+      });
+      listEl.appendChild(row);
+    });
+    // Scroll focused row into view
+    if (focusedIndex >= 0) {
+      const focusedEl = listEl.children[focusedIndex] as HTMLElement | undefined;
+      focusedEl?.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
+  const applyFilter = (query: string) => {
+    const q = query.trim().toLowerCase();
+    if (!q) {
+      filtered = COUNTRY_LIST.slice();
+    } else {
+      filtered = COUNTRY_LIST.filter(
+        (entry) =>
+          entry.name.toLowerCase().includes(q) ||
+          entry.iso.toLowerCase().includes(q) ||
+          entry.code.includes(q.replace(/^\+/, '')),
+      );
+    }
+    focusedIndex = filtered.findIndex((e) => e.iso === currentIso);
+    if (focusedIndex === -1 && filtered.length > 0) focusedIndex = 0;
+    renderList();
+  };
+
+  const onDocumentMouseDown = (e: MouseEvent) => {
+    if (!isOpen) return;
+    if (!wrapper.contains(e.target as Node)) close();
+  };
+
+  const open = () => {
+    if (disabled || isOpen) return;
+    isOpen = true;
+    popover.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    searchInput.value = '';
+    applyFilter('');
+    searchInput.focus();
+    // Only register the outside-click handler while the popover is open. The
+    // previous version registered one document listener per picker at
+    // construction time and never removed it, which leaked global handlers
+    // every time the verification card re-rendered.
+    document.addEventListener('mousedown', onDocumentMouseDown);
+  };
+
+  const close = () => {
+    if (!isOpen) return;
+    isOpen = false;
+    popover.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('mousedown', onDocumentMouseDown);
+  };
+
+  const select = (iso: CountryCode) => {
+    const changed = iso !== currentIso;
+    currentIso = iso;
+    renderButton();
+    close();
+    if (changed && changeHandler) changeHandler(iso);
+  };
+
+  button.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (isOpen) close();
+    else open();
+  });
+
+  searchInput.addEventListener('input', () => {
+    applyFilter(searchInput.value);
+  });
+
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close();
+      button.focus();
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (filtered.length === 0) return;
+      focusedIndex = (focusedIndex + 1) % filtered.length;
+      renderList();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (filtered.length === 0) return;
+      focusedIndex = (focusedIndex - 1 + filtered.length) % filtered.length;
+      renderList();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = filtered[focusedIndex];
+      if (target) select(target.iso);
+    }
+  });
+
+  renderButton();
+
+  return {
+    el: wrapper,
+    getIso: () => currentIso,
+    getCode: () => COUNTRY_BY_ISO.get(currentIso)?.code ?? '1',
+    setIso: (iso) => {
+      if (COUNTRY_BY_ISO.has(iso)) {
+        currentIso = iso;
+        renderButton();
+      }
+    },
+    setDisabled: (d) => {
+      disabled = d;
+      button.disabled = d;
+      if (d) close();
+    },
+    onChange: (handler) => {
+      changeHandler = handler;
+    },
+  };
+}
+
+interface DigitBubblePhoneInput {
+  el: HTMLElement;
+  getDigits(): string;
+  setDigits(digits: string): void;
+  setIso(iso: CountryCode): void;
+  setDisabled(disabled: boolean): void;
+  focus(): void;
+  clear(): void;
+}
+
+/**
+ * Renders a phone number as a sequence of digit cells with country-specific
+ * separator glyphs (e.g. `(___) ___-____` for US). Uses libphonenumber-js
+ * AsYouType + example numbers to derive the mask. A hidden <input type="tel">
+ * is the source of truth for the value; cells re-render on input/blur and
+ * relay keystrokes back to the hidden input. Maintains accessibility via the
+ * hidden input's label.
+ */
+function createDigitBubblePhoneInput(initialIso: CountryCode = 'US'): DigitBubblePhoneInput {
+  let currentIso: CountryCode = COUNTRY_BY_ISO.has(initialIso) ? initialIso : 'US';
+  let digits = '';
+  let disabled = false;
+
+  const getExpectedDigitCount = (iso: CountryCode): number => {
+    try {
+      const example = getExampleNumber(iso, examples as any);
+      if (example) return example.nationalNumber.length;
+    } catch {
+      // fall through
+    }
+    return 10;
+  };
+
+  const getFormatted = (iso: CountryCode, raw: string): string => {
+    if (!raw) return '';
+    try {
+      const formatter = new AsYouType(iso);
+      return formatter.input(raw);
+    } catch {
+      return raw;
+    }
+  };
+
+  const getMask = (iso: CountryCode): string => {
+    const example = (() => {
+      try {
+        return getExampleNumber(iso, examples as any);
+      } catch {
+        return null;
+      }
+    })();
+    if (!example) {
+      return '__________';
+    }
+    const formatted = example.formatNational();
+    // Strip the leading country code-like prefix if present (some locales include it).
+    return formatted.replace(/\d/g, '_');
+  };
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'sunny-digit-phone';
+
+  const cellsEl = document.createElement('div');
+  cellsEl.className = 'sunny-digit-phone__cells';
+  cellsEl.setAttribute('aria-hidden', 'true');
+
+  // Hidden text input — the real keyboard target. Holds digits only.
+  const hidden = document.createElement('input');
+  hidden.type = 'tel';
+  hidden.className = 'sunny-digit-phone__input';
+  hidden.inputMode = 'numeric';
+  hidden.autocomplete = 'tel-national';
+  hidden.setAttribute('aria-label', 'Phone number');
+
+  wrapper.appendChild(cellsEl);
+  wrapper.appendChild(hidden);
+
+  const render = () => {
+    cellsEl.innerHTML = '';
+    const mask = getMask(currentIso);
+    const expected = getExpectedDigitCount(currentIso);
+    let digitCursor = 0;
+    const overflow = digits.length > expected;
+    for (const ch of mask) {
+      if (ch === '_') {
+        const cell = document.createElement('span');
+        cell.className = 'sunny-digit-phone__cell';
+        const d = digits[digitCursor++];
+        if (d !== undefined) {
+          cell.textContent = d;
+          cell.classList.add('sunny-digit-phone__cell--filled');
+        } else {
+          cell.textContent = '';
+        }
+        // Mark the next-empty cell as the "active" one for caret styling.
+        if (d === undefined && digitCursor - 1 === digits.length && !disabled) {
+          cell.classList.add('sunny-digit-phone__cell--active');
+        }
+        cellsEl.appendChild(cell);
+      } else {
+        const sep = document.createElement('span');
+        sep.className = 'sunny-digit-phone__sep';
+        sep.textContent = ch;
+        cellsEl.appendChild(sep);
+      }
+    }
+    // Render any overflow digits in a trailing run so users see what they typed
+    // even when they exceed the expected length (some carriers tolerate trailing
+    // digits; we'd rather show than silently swallow).
+    if (overflow) {
+      for (let i = expected; i < digits.length; i++) {
+        const cell = document.createElement('span');
+        cell.className = 'sunny-digit-phone__cell sunny-digit-phone__cell--filled sunny-digit-phone__cell--overflow';
+        cell.textContent = digits[i] ?? '';
+        cellsEl.appendChild(cell);
+      }
+    }
+  };
+
+  // Focus the hidden input when the user clicks the cells row.
+  wrapper.addEventListener('click', (e) => {
+    if (disabled) return;
+    if (e.target === hidden) return;
+    e.preventDefault();
+    hidden.focus();
+  });
+
+  hidden.addEventListener('input', () => {
+    const newDigits = hidden.value.replace(/\D/g, '');
+    digits = newDigits;
+    // Surface the formatted value in the hidden input's accessible name via aria.
+    const formatted = getFormatted(currentIso, digits);
+    hidden.setAttribute('data-formatted', formatted);
+    render();
+  });
+
+  hidden.addEventListener('focus', () => {
+    wrapper.classList.add('sunny-digit-phone--focused');
+    render();
+  });
+  hidden.addEventListener('blur', () => {
+    wrapper.classList.remove('sunny-digit-phone--focused');
+    render();
+  });
+
+  render();
+
+  return {
+    el: wrapper,
+    getDigits: () => digits,
+    setDigits: (d) => {
+      digits = (d || '').replace(/\D/g, '');
+      hidden.value = digits;
+      render();
+    },
+    setIso: (iso) => {
+      if (!COUNTRY_BY_ISO.has(iso)) return;
+      currentIso = iso;
+      render();
+    },
+    setDisabled: (d) => {
+      disabled = d;
+      hidden.disabled = d;
+      render();
+    },
+    focus: () => hidden.focus(),
+    clear: () => {
+      digits = '';
+      hidden.value = '';
+      render();
+    },
+  };
+}
+
 
 type ArtifactSegment =
   | { type: 'text'; value: string }
@@ -399,7 +605,16 @@ type ArtifactSegment =
   | { type: 'minimal_profile'; data: any }
   | { type: 'legacy_profile'; data: any }
   | { type: 'provider_search_results'; data: ProviderSearchResultsArtifact }
-  | { type: 'verification_flow'; action: string };
+  // Location-grouped variants emitted by the four mcp-external search tools
+  // introduced in monorepo PR #469. The flat `provider_search_results`
+  // variant above is retained for asksunny / consumer chat and the legacy
+  // mcp-external `search_providers` tool (now removed).
+  | { type: 'location_search_results'; data: LocationSearchResultsArtifact }
+  | { type: 'provider_name_search_results'; data: ProviderNameSearchResultsArtifact }
+  | { type: 'location_detail'; data: LocationDetailArtifact }
+  | { type: 'verification_flow'; action: string; phone?: string; email?: string }
+  | { type: 'scheduling_progress'; data: SchedulingProgressArtifact | null }
+  | { type: 'email_confirm'; email: string };
 type ApprovalState = 'approved' | 'rejected';
 
 interface ProviderCardViewModel {
@@ -428,6 +643,7 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     fontFamily,
     dimensions,
     passwordlessAuth: initialPasswordlessAuth,
+    verificationPrefill,
   } = options;
 
   let passwordlessAuth = initialPasswordlessAuth;
@@ -480,17 +696,22 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     ? `
         <div class="sunny-chat__suggestions" aria-label="Example prompts">
           ${normalizedSuggestions
-            .map(
-              (suggestion) => `
+            .map((suggestion) => {
+              const classes = ['sunny-chat__suggestion-btn'];
+              if (suggestion.emphasis === 'primary') {
+                classes.push('sunny-chat__suggestion-btn--primary');
+              }
+              return `
                 <button
                   type="button"
-                  class="sunny-chat__suggestion-btn"
+                  class="${classes.join(' ')}"
                   data-suggestion-prompt="${escapeHtml(suggestion.prompt ?? suggestion.label)}"
+                  ${suggestion.requiresAuth ? 'data-suggestion-requires-auth="true"' : ''}
                 >
                   ${escapeHtml(suggestion.label)}
                 </button>
-              `,
-            )
+              `;
+            })
             .join('')}
         </div>
       `
@@ -514,6 +735,12 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
             <path d="M6 6l12 12M6 18L18 6" stroke-linecap="round" />
           </svg>
         </button>
+        <div class="sunny-chat__status" role="status" aria-live="polite" hidden>
+          <div class="sunny-chat__status-line">
+            <span class="sunny-chat__status-label"></span>
+          </div>
+          <div class="sunny-chat__status-bubbles"></div>
+        </div>
         <div class="sunny-chat__messages" aria-live="polite"></div>
         <div class="sunny-chat-modal__composer">
           <input type="text" class="sunny-chat-modal__input" placeholder="${escapeHtml(placeholder)}" aria-label="${escapeHtml(placeholder)}" />
@@ -539,7 +766,7 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
                   <span class="sunny-chat__branding-mark" aria-hidden="true"></span>
                   <span class="sunny-chat__branding-copy">
                     Powered by
-                    <a href="https://sunnyhealth.com" target="_blank" rel="noopener noreferrer" class="sunny-chat__branding-link">Sunny Health AI</a>
+                    <a href="https://sunnyhealthai.com" target="_blank" rel="noopener noreferrer" class="sunny-chat__branding-link">Sunny Health AI</a>
                   </span>
                 </div>
               </div>
@@ -561,11 +788,209 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
   const triggerInput = root.querySelector('.sunny-chat__trigger-input') as HTMLInputElement;
   const triggerSendBtn = triggerContainer.querySelector('.sunny-chat__send-btn') as HTMLButtonElement;
   const suggestionButtons = Array.from(root.querySelectorAll('.sunny-chat__suggestion-btn')) as HTMLButtonElement[];
+  const statusEl = root.querySelector('.sunny-chat__status') as HTMLElement;
+  const statusLabelEl = statusEl.querySelector('.sunny-chat__status-label') as HTMLElement;
+  const statusBubblesEl = statusEl.querySelector('.sunny-chat__status-bubbles') as HTMLElement;
 
   let unsubscribes: Array<() => void> = [];
   let latestSnapshot: SunnyAgentsClientSnapshot | null = null;
   let isExpanded = false;
   let isClosing = false; // Flag to prevent immediate reopen on focus
+  let latestProgress: SchedulingProgressArtifact | null = null;
+  let progressConversationId: string | null = null;
+
+  // Map the agent's flow id to a short, calm status label.
+  const statusLabelForFlow = (flow?: string): string => {
+    switch (flow) {
+      case 'reschedule':
+        return 'Rescheduling your appointment…';
+      case 'cancel':
+        return 'Cancelling your appointment…';
+      case 'schedule':
+      default:
+        return 'Booking your appointment…';
+    }
+  };
+
+  // Canonical bubble layout per flow. Each flow has a fixed pipeline of
+  // steps; the row always renders one slot per canonical step, in this
+  // exact order. The agent reports which ids it considers satisfied via
+  // `completed_steps`, and the SDK checks the corresponding bubble.
+  //
+  // Progress is monotonic: once a bubble is checked off it stays checked
+  // for the lifetime of this flow, even if the agent later drops that id
+  // from `completed_steps` (e.g. re-asks the user to pick a provider).
+  // Bubbles may light up out of order — if the user volunteers their group
+  // ID first, `insurance` lights up immediately even though it's near the
+  // end of the row — but they never *un*-light. Labels are kept short
+  // because 8 of them have to fit across the chat width on mobile.
+  const CANONICAL_STEPS: Record<string, Array<{ id: string; label: string }>> = {
+    schedule: [
+      { id: 'reason', label: 'Reason' },
+      { id: 'plan', label: 'Plan' },
+      { id: 'provider', label: 'Provider' },
+      { id: 'location', label: 'Location' },
+      { id: 'time', label: 'Time' },
+      { id: 'patient', label: 'Patient' },
+      { id: 'insurance', label: 'Insurance' },
+      { id: 'verify', label: 'Verify' },
+    ],
+    reschedule: [
+      { id: 'appointment', label: 'Appointment' },
+      { id: 'time', label: 'New time' },
+      { id: 'provider', label: 'Provider' },
+      { id: 'verify', label: 'Verify' },
+    ],
+    cancel: [
+      { id: 'appointment', label: 'Appointment' },
+      { id: 'confirm', label: 'Confirm' },
+      { id: 'verify', label: 'Verify' },
+    ],
+  };
+
+  // Compute the in-arrival-order list of completed step ids for this
+  // payload. Prefers the agent's `completed_steps` array order (since
+  // that's how we'll deduce "what the user gave us first"); falls back
+  // to legacy current_step inference against canonical order.
+  const completedOrderForData = (data: SchedulingProgressArtifact): string[] => {
+    if (Array.isArray(data.completed_steps)) {
+      // De-dupe while preserving first occurrence order.
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const id of data.completed_steps) {
+        if (typeof id === 'string' && !seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      }
+      return out;
+    }
+    const flow = data.flow ?? 'schedule';
+    const steps = CANONICAL_STEPS[flow] ?? CANONICAL_STEPS.schedule;
+    const cs = typeof data.current_step === 'number' ? data.current_step : 0;
+    return steps.slice(0, Math.max(0, Math.min(cs - 1, steps.length))).map((s) => s.id);
+  };
+
+  // Track the row's currently-rendered state so we can do incremental
+  // diff updates rather than rebuilding on every streamed token batch.
+  let renderedFlow: string | null = null;
+  // Monotonic set of step ids that have been checked off in this flow.
+  // Grows only — an id leaving the agent's `completed_steps` does not
+  // remove it from here. Reset on flow change or flow completion.
+  let completedIds = new Set<string>();
+
+  const buildBubbleSlot = (
+    step: { id: string; label: string } | null,
+  ): HTMLDivElement => {
+    const slot = document.createElement('div');
+    slot.className = 'sunny-chat__status-slot';
+    const bubble = document.createElement('span');
+    bubble.className = 'sunny-chat__status-bubble';
+    bubble.setAttribute('role', 'img');
+    if (step) {
+      bubble.title = step.label;
+      bubble.dataset.stepId = step.id;
+      bubble.setAttribute('aria-label', `${step.label}: done`);
+      bubble.classList.add('sunny-chat__status-bubble--done');
+      bubble.innerHTML =
+        '<svg viewBox="0 0 12 12" aria-hidden="true" focusable="false">' +
+        '<path d="M2.5 6.2 5 8.5l4.5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '</svg>';
+    } else {
+      bubble.setAttribute('aria-label', 'pending');
+    }
+    const label = document.createElement('span');
+    label.className = 'sunny-chat__status-slot-label';
+    label.textContent = step?.label ?? '';
+    slot.appendChild(bubble);
+    slot.appendChild(label);
+    return slot;
+  };
+
+  const fillSlot = (slot: HTMLElement, step: { id: string; label: string }) => {
+    const bubble = slot.querySelector('.sunny-chat__status-bubble') as HTMLElement | null;
+    const labelEl = slot.querySelector('.sunny-chat__status-slot-label') as HTMLElement | null;
+    if (!bubble || !labelEl) return;
+    bubble.title = step.label;
+    bubble.dataset.stepId = step.id;
+    bubble.setAttribute('aria-label', `${step.label}: done`);
+    bubble.classList.add('sunny-chat__status-bubble--done');
+    bubble.innerHTML =
+      '<svg viewBox="0 0 12 12" aria-hidden="true" focusable="false">' +
+      '<path d="M2.5 6.2 5 8.5l4.5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '</svg>';
+    labelEl.textContent = step.label;
+  };
+
+  const renderStatusBubbles = (data: SchedulingProgressArtifact) => {
+    const flow = data.flow ?? 'schedule';
+    const steps = CANONICAL_STEPS[flow] ?? CANONICAL_STEPS.schedule;
+    const validIds = new Set(steps.map((s) => s.id));
+    const totalSlots = steps.length;
+
+    // On flow change, drop any previously-filled ids from the prior flow.
+    if (renderedFlow !== flow) completedIds = new Set<string>();
+
+    // Merge incoming completed ids into the cumulative set. Monotonic:
+    // we never remove an id once it's been seen as completed.
+    for (const id of completedOrderForData(data)) {
+      if (validIds.has(id)) completedIds.add(id);
+    }
+
+    if (renderedFlow !== flow || statusBubblesEl.children.length !== totalSlots) {
+      // Flow changed (or first render): build the slot row in canonical
+      // order. Each slot is pre-assigned to its canonical step; filled
+      // bubbles get the label, empty bubbles render as placeholders.
+      statusBubblesEl.innerHTML = '';
+      for (const step of steps) {
+        statusBubblesEl.appendChild(
+          buildBubbleSlot(completedIds.has(step.id) ? step : null),
+        );
+      }
+    } else {
+      // Same flow: walk slots in canonical order, fill any that the LLM
+      // has now marked complete. Never empty a slot — progress is monotonic.
+      const slotEls = Array.from(statusBubblesEl.children) as HTMLElement[];
+      for (let i = 0; i < totalSlots; i++) {
+        const slot = slotEls[i];
+        const step = steps[i];
+        if (!slot || !step) continue;
+        const isDone = completedIds.has(step.id);
+        const alreadyDone = slot
+          .querySelector('.sunny-chat__status-bubble')
+          ?.classList.contains('sunny-chat__status-bubble--done');
+        if (isDone && !alreadyDone) fillSlot(slot, step);
+      }
+    }
+
+    renderedFlow = flow;
+  };
+
+  const applySchedulingProgress = (data: SchedulingProgressArtifact | null) => {
+    if (!data) return;
+    if (data.completed) {
+      latestProgress = null;
+      statusEl.hidden = true;
+      statusLabelEl.textContent = '';
+      statusBubblesEl.innerHTML = '';
+      renderedFlow = null;
+      completedIds = new Set<string>();
+      return;
+    }
+    statusLabelEl.textContent = statusLabelForFlow(data.flow);
+    renderStatusBubbles(data);
+    statusEl.hidden = false;
+    latestProgress = data;
+  };
+
+  const clearSchedulingProgress = () => {
+    latestProgress = null;
+    statusEl.hidden = true;
+    statusLabelEl.textContent = '';
+    statusBubblesEl.innerHTML = '';
+    renderedFlow = null;
+    completedIds = new Set<string>();
+  };
 
   // Send-button loading spinner for tokenExchange users (anonymous === false)
   if (!anonymous) {
@@ -623,6 +1048,9 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
   let streamingBubbleEl: HTMLElement | null = null;
   let lastRenderedMessageCount = 0;
   let lastRenderedConvoId: string | null = null;
+  // Gate sends while the assistant is mid-response — additional user
+  // messages aren't incorporated into the in-flight reply.
+  let isAssistantResponding = false;
 
   const render = (snapshot?: SunnyAgentsClientSnapshot) => {
     const snap = snapshot ?? client.getSnapshot();
@@ -645,6 +1073,21 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     const streamingMsg = lastMsg?.role === 'assistant' && lastMsg.isStreaming ? lastMsg : null;
     const currentStreamId = streamingMsg?.id ?? null;
     const isThinking = streamingMsg && (!streamingMsg.text || streamingMsg.text === '…' || streamingMsg.text === '...');
+
+    // Scan every visible message rather than just the last one. The
+    // last-visible-message heuristic (`streamingMsg`) is correct for the
+    // in-place fast-path render below, but it can miss a still-streaming
+    // assistant reply when something else is rendered after it (a tool
+    // result, a synthesized status message, etc.), reopening sends while
+    // a stream is genuinely in flight.
+    isAssistantResponding = visibleMessages.some(
+      (m) => m.role === 'assistant' && m.isStreaming,
+    );
+    modalSendBtn.disabled = isAssistantResponding;
+    triggerSendBtn.disabled = isAssistantResponding;
+    suggestionButtons.forEach((btn) => {
+      btn.disabled = isAssistantResponding;
+    });
 
     // Fast path: if only the streaming message content changed, update in-place
     const structureChanged =
@@ -698,6 +1141,13 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     streamingBubbleEl = null;
     streamingMsgId = currentStreamId;
     lastRenderedMessageCount = visibleMessages.length;
+    // Clear pinned progress when the active conversation changes — progress
+    // belongs to a flow, not the widget. Messages in the new conversation
+    // will re-emit progress artifacts as they re-render.
+    if (progressConversationId !== convo.id) {
+      clearSchedulingProgress();
+      progressConversationId = convo.id;
+    }
     lastRenderedConvoId = convo.id;
 
     for (const msg of visibleMessages) {
@@ -724,6 +1174,15 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
           (el as HTMLElement).style.animation = 'none';
           (el as HTMLElement).style.opacity = '1';
         });
+      }
+      // Skip rendering an empty assistant card. The most common case is a
+      // standalone `{scheduling_progress}` message: appendAssistantContent
+      // already fired the side-effect (the pinned bubbles updated) but the
+      // bubble itself has no inline content — appending it would leave a
+      // blank assistant row in the message stream. User messages and
+      // streaming-thinking states are handled elsewhere.
+      if (msg.role === 'assistant' && !msg.isStreaming && bubble.children.length === 0) {
+        continue;
       }
       row.appendChild(bubble);
       messagesEl.appendChild(row);
@@ -759,6 +1218,29 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     return bubble;
   };
 
+  const PROVIDER_SEARCH_TOOLS = new Set([
+    // legacy mcp-external (removed in monorepo PR #469) + asksunny tools.
+    // Kept here so older partner deployments and consumer chat still trigger
+    // the "Reviewing real-time provider data..." status overlay.
+    'search_providers',
+    'search_provider_info',
+    'search_providers_by_specialty_with_cost',
+    // mcp-external location-grouped search tools introduced in PR #469.
+    'search_providers_by_specialty',
+    'search_locations_by_name',
+    'find_provider_by_name',
+    'get_location_providers',
+  ]);
+  const APPOINTMENT_REQUEST_TOOLS = new Set([
+    'request_appointment',
+    'schedule_appointment',
+  ]);
+  const PROVIDER_SEARCH_STATUS =
+    'Reviewing real-time provider data for insurance network, location, and preferences';
+  const APPOINTMENT_REQUEST_STATUS = 'Checking final details before starting the appointment request';
+  const ALMOST_THERE_DELAY_MS = 3000;
+  const GENERIC_SEND_FAILURE_MESSAGE = "Hm, something didn't go through. Let's give it another try.";
+
   const getThinkingStatus = (msg: SunnyAgentMessage): string => {
     const items = msg.outputItems;
     if (!items || items.length === 0) return 'Thinking';
@@ -767,10 +1249,14 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
       const item = items[i];
       if (!item?.type) continue;
       if (item.type === 'mcp_approval_request') return 'Awaiting approval';
-      if (item.type === 'mcp_call') return 'Using tools';
-      if (item.type === 'function_call' || item.type === 'function_call_output') {
-        const name = item.name ? `: ${item.name}` : '';
-        return `Calling tool${name}`;
+      if (
+        item.type === 'function_call' ||
+        item.type === 'function_call_output' ||
+        item.type === 'mcp_call'
+      ) {
+        if (item.name && PROVIDER_SEARCH_TOOLS.has(item.name)) return PROVIDER_SEARCH_STATUS;
+        if (item.name && APPOINTMENT_REQUEST_TOOLS.has(item.name)) return APPOINTMENT_REQUEST_STATUS;
+        return 'Thinking';
       }
       if (item.type === 'web_search_call') return 'Searching';
       if (item.type === 'reasoning') return 'Reasoning';
@@ -793,6 +1279,16 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
       </div>
       <span class="sunny-chat__thinking-label">${label}\u2026</span>
     `;
+    if (label === 'Thinking') {
+      const labelEl = orb.querySelector('.sunny-chat__thinking-label') as HTMLElement | null;
+      if (labelEl) {
+        setTimeout(() => {
+          if (labelEl.isConnected && labelEl.textContent === 'Thinking\u2026') {
+            labelEl.textContent = 'Almost there\u2026';
+          }
+        }, ALMOST_THERE_DELAY_MS);
+      }
+    }
     return orb;
   };
 
@@ -800,10 +1296,17 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     const baseText = message.text || (message.isStreaming ? '…' : '');
     const segments = splitArtifactSegments(baseText);
     if (!segments.length) {
-      const paragraph = createParagraph(baseText, true);
-      if (paragraph) {
-        container.appendChild(paragraph);
-      }
+      // segments comes back empty only when the artifact parser fully
+      // consumed/truncated the input — i.e. the entire message was
+      // tag content (a `{scheduling_progress}` ping with no surrounding
+      // prose, or a partial open tag mid-stream). Rendering `baseText`
+      // here would put the raw unprocessed tag back into the bubble,
+      // which is the exact JSON leak users have complained about. The
+      // correct behavior is to render nothing in this branch — the
+      // side-effects (progress bubble updates, verification card
+      // creation, etc.) already fired inside the segment iteration
+      // (or, here, never fired, which is fine because there were no
+      // matched tags to act on).
       return;
     }
 
@@ -843,8 +1346,31 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
           card.style.animationDelay = `${index * 100}ms`;
           container.appendChild(card);
         });
+      } else if (segment.type === 'location_search_results') {
+        const cards = createLocationSearchResultsCard(segment.data);
+        cards.forEach((card, index) => {
+          card.style.animationDelay = `${index * 100}ms`;
+          container.appendChild(card);
+        });
+      } else if (segment.type === 'provider_name_search_results') {
+        const cards = createProviderNameSearchResultsCard(segment.data);
+        cards.forEach((card, index) => {
+          card.style.animationDelay = `${index * 100}ms`;
+          container.appendChild(card);
+        });
+      } else if (segment.type === 'location_detail') {
+        const card = createLocationDetailCard(segment.data);
+        card.style.animationDelay = '0ms';
+        container.appendChild(card);
       } else if (segment.type === 'verification_flow') {
-        container.appendChild(createVerificationFlowComponent(passwordlessAuth, client, config));
+        const autoStart = (segment.phone || segment.email) ? { phone: segment.phone, email: segment.email } : undefined;
+        container.appendChild(createVerificationFlowComponent(passwordlessAuth, client, config, verificationPrefill, autoStart));
+      } else if (segment.type === 'scheduling_progress') {
+        // Progress artifacts render as a pinned bar at the top of the modal,
+        // not inline in the bubble. Just update state here.
+        applySchedulingProgress(segment.data);
+      } else if (segment.type === 'email_confirm') {
+        container.appendChild(createEmailConfirmCard(segment.email, client));
       }
     }
   };
@@ -905,6 +1431,25 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     }
 
     return paragraph;
+  };
+
+  // Optimistically render a user bubble immediately on send so the user gets
+  // visual confirmation that the message was accepted, instead of seeing it
+  // sit in the input for the duration of the createConversation/ws round-trip
+  // (3-5s in authenticated mode). When the snapshot arrives, render() does a
+  // structural rebuild and replaces this placeholder with the real bubble.
+  const appendOptimisticUserBubble = (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const row = document.createElement('div');
+    row.className = 'sunny-chat__message sunny-chat__message--user';
+    const bubble = document.createElement('div');
+    bubble.className = 'sunny-chat__bubble';
+    const paragraph = createParagraph(trimmed, false);
+    if (paragraph) bubble.appendChild(paragraph);
+    row.appendChild(bubble);
+    messagesEl.appendChild(row);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
   };
 
   const renderApprovalCards = (message: SunnyAgentMessage, approvals: Map<string, ApprovalState>, conversationId: string) => {
@@ -1013,7 +1558,31 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     return card;
   };
 
-  const createVerificationFlowComponent = (authManager: PasswordlessAuthManager | undefined, client: SunnyAgentsClient, clientConfig: SunnyAgentsConfig | undefined): HTMLElement => {
+  const formatPhoneForDisplay = (value: string): string => {
+    const digits = value.replace(/\D/g, '');
+    if (digits.length === 11 && digits.startsWith('1')) {
+      return `(${digits.slice(1, 4)}) ${digits.slice(4, 7)}-${digits.slice(7)}`;
+    }
+    if (digits.length === 10) {
+      return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
+    }
+    return value;
+  };
+
+  const createVerificationFlowComponent = (
+    authManager: PasswordlessAuthManager | undefined,
+    client: SunnyAgentsClient,
+    clientConfig: SunnyAgentsConfig | undefined,
+    prefill?: { phone?: string },
+    autoStart?: { phone?: string },
+    pendingPrompt?: string,
+    options?: {
+      /** Called with the conversation id returned by sendMessage(pendingPrompt)
+       *  so the outer scope can keep persistedConversationId in sync — without
+       *  this, the user's next message can spawn yet another conversation. */
+      onPendingPromptSent?: (conversationId: string) => void;
+    },
+  ): HTMLElement => {
     const card = document.createElement('div');
     card.className = 'sunny-verification-flow';
 
@@ -1026,99 +1595,102 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
       return card;
     }
 
-    // Check if user is already authenticated - if so, show success state immediately
+    // If the user already has a valid auth token at render time, the agent
+    // shouldn't have emitted this tag — render nothing rather than flashing a
+    // stale "you're verified" banner that confuses re-auth / alternative-
+    // method flows. The agent continues with whatever it says after the tag.
     if (authManager.isAuthenticated()) {
-      const successMessage = document.createElement('div');
-      successMessage.className = 'sunny-verification-flow__success';
-      successMessage.textContent = '✓ Verification successful! You are now authenticated.';
-      card.appendChild(successMessage);
+      card.style.display = 'none';
       return card;
     }
 
     // Form state
     let waitingForCode = false;
-    let currentEmail: string | null = null;
     let currentPhone: string | null = null;
     let isSendingCode = false;
     let isVerifyingCode = false;
+    // Set when OTP succeeded but the held pendingPrompt failed to deliver.
+    // Putting the form in a third state (instead of either OTP-entry or
+    // sending-OTP) so the action button reads "Retry sending" and the
+    // submit handler routes to a fresh pendingPrompt send rather than
+    // round-tripping a brand-new OTP for an already-verified user.
+    let verifiedAwaitingSend = false;
+
+    // If the agent passed a phone via the {verification_flow} tag, skip
+    // the manual input step and auto-send the OTP to the known value.
+    // Email autoStart values from the tag are ignored — this SDK is
+    // phone-only since v0.0.62. The agent should stop emitting email
+    // hints; until it does, we treat the email field as silently
+    // dropped rather than blocking the flow.
+    //
+    // Canonicalize the agent-supplied phone the same way the manual
+    // flow does. The agent may send a national-format string (e.g.
+    // "(415) 555-1234") or an E.164 ("+14155551234") — parse with
+    // libphonenumber-js and use the canonical E.164 form for startLogin
+    // and downstream resend/verify. If parsing fails (no `+`, no
+    // country context), fall back to the raw trimmed value so we don't
+    // refuse a tag the agent emitted in a format libphonenumber-js
+    // couldn't validate without more info.
+    const autoStartedPhoneRaw = autoStart?.phone?.trim() || null;
+    const autoStartedPhone = (() => {
+      if (!autoStartedPhoneRaw) return null;
+      try {
+        const parsed = parsePhoneNumberFromString(autoStartedPhoneRaw);
+        if (parsed?.isValid()) return parsed.format('E.164');
+      } catch {
+        // fall through to the raw value
+      }
+      return autoStartedPhoneRaw;
+    })();
+    const hasAutoStart = !!autoStartedPhone;
 
     // Create form container
     const form = document.createElement('form');
     form.className = 'sunny-verification-flow__form';
     form.addEventListener('submit', (e) => e.preventDefault());
 
-    // Email/Phone input group
+    // Input group: country picker + digit-bubble phone field. Email OTP
+    // was removed in v0.0.62 — verification is phone-only.
     const inputGroup = document.createElement('div');
     inputGroup.className = 'sunny-verification-flow__input-group';
 
-    // Toggle between email and phone
-    const methodToggle = document.createElement('div');
-    methodToggle.className = 'sunny-verification-flow__method-toggle';
-    const emailTab = document.createElement('button');
-    emailTab.type = 'button';
-    emailTab.className = 'sunny-verification-flow__tab sunny-verification-flow__tab--active';
-    emailTab.textContent = 'Email';
-    const phoneTab = document.createElement('button');
-    phoneTab.type = 'button';
-    phoneTab.className = 'sunny-verification-flow__tab';
-    phoneTab.textContent = 'Phone';
+    // Reset post-success / post-OTP-sent UI when the user picks the "Use
+    // a different phone" escape hatch. Keeps the form interactive after
+    // a previously-rendered success state.
+    const resetToFreshInput = () => {
+      if (isSendingCode || isVerifyingCode) return;
+      waitingForCode = false;
+      currentPhone = null;
+      clearCodeInputs();
+      hideStatus();
+      stopResendTimer();
+      successMessage.style.display = 'none';
+      form.style.display = '';
+      codeGroup.style.display = 'none';
+      useDifferentLink.style.display = 'none';
+      updateUI();
+    };
 
-    let useEmail = true;
-    emailTab.addEventListener('click', () => {
-      useEmail = true;
-      emailTab.classList.add('sunny-verification-flow__tab--active');
-      phoneTab.classList.remove('sunny-verification-flow__tab--active');
-      emailInput.style.display = 'block';
-      phoneRow.style.display = 'none';
-    });
-    phoneTab.addEventListener('click', () => {
-      useEmail = false;
-      phoneTab.classList.add('sunny-verification-flow__tab--active');
-      emailTab.classList.remove('sunny-verification-flow__tab--active');
-      emailInput.style.display = 'none';
-      phoneRow.style.display = 'flex';
-    });
-
-    methodToggle.appendChild(emailTab);
-    methodToggle.appendChild(phoneTab);
-
-    // Email input
-    const emailInput = document.createElement('input');
-    emailInput.type = 'email';
-    emailInput.className = 'sunny-verification-flow__input';
-    emailInput.placeholder = 'Enter your email';
-    emailInput.disabled = waitingForCode || isSendingCode;
-
-    // Phone row: region dropdown + phone input
+    // Phone row: country picker + digit-bubble phone input. Always
+    // visible — no email toggle.
     const phoneRow = document.createElement('div');
     phoneRow.className = 'sunny-verification-flow__phone-row';
-    phoneRow.style.display = 'none';
 
-    const phoneRegionSelect = document.createElement('select');
-    phoneRegionSelect.className = 'sunny-verification-flow__phone-region';
-    phoneRegionSelect.disabled = waitingForCode || isSendingCode;
-    phoneRegionSelect.setAttribute('aria-label', 'Country or region');
-    for (const { code, label } of COUNTRY_CODES) {
-      const option = document.createElement('option');
-      option.value = code;
-      option.textContent = label;
-      if (code === '1' && label.includes('United States')) {
-        option.selected = true;
-      }
-      phoneRegionSelect.appendChild(option);
+    const countryPicker = createCountryPicker('US');
+    countryPicker.setDisabled(waitingForCode || isSendingCode);
+
+    const phoneInput = createDigitBubblePhoneInput('US');
+    phoneInput.setDisabled(waitingForCode || isSendingCode);
+    if (prefill?.phone) {
+      phoneInput.setDigits(prefill.phone);
     }
+    countryPicker.onChange((iso) => {
+      phoneInput.setIso(iso);
+    });
 
-    const phoneInput = document.createElement('input');
-    phoneInput.type = 'tel';
-    phoneInput.className = 'sunny-verification-flow__input';
-    phoneInput.placeholder = 'Enter your phone number';
-    phoneInput.disabled = waitingForCode || isSendingCode;
+    phoneRow.appendChild(countryPicker.el);
+    phoneRow.appendChild(phoneInput.el);
 
-    phoneRow.appendChild(phoneRegionSelect);
-    phoneRow.appendChild(phoneInput);
-
-    inputGroup.appendChild(methodToggle);
-    inputGroup.appendChild(emailInput);
     inputGroup.appendChild(phoneRow);
 
     // Code input (hidden initially) - 6 separate inputs for each digit
@@ -1180,6 +1752,75 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
 
     codeGroup.appendChild(codeInputsContainer);
 
+    // Resend code link — appears under the code inputs once a code has been
+    // sent. Rate-limited by a 30-second countdown so users can't hammer the
+    // OTP endpoint.
+    const resendRow = document.createElement('div');
+    resendRow.className = 'sunny-verification-flow__resend-row';
+    const resendLink = document.createElement('button');
+    resendLink.type = 'button';
+    resendLink.className = 'sunny-verification-flow__resend';
+    resendLink.textContent = 'Resend code';
+    resendLink.disabled = true;
+    resendRow.appendChild(resendLink);
+    codeGroup.appendChild(resendRow);
+
+    let resendTimerSeconds = 0;
+    let resendTimerInterval: ReturnType<typeof setInterval> | null = null;
+    const stopResendTimer = () => {
+      if (resendTimerInterval) {
+        clearInterval(resendTimerInterval);
+        resendTimerInterval = null;
+      }
+    };
+    const startResendTimer = () => {
+      stopResendTimer();
+      resendTimerSeconds = 30;
+      resendLink.disabled = true;
+      resendLink.textContent = `Resend code in ${resendTimerSeconds}s`;
+      resendTimerInterval = setInterval(() => {
+        // Auto-cleanup if the card was detached from the DOM.
+        if (!document.body.contains(resendLink)) {
+          stopResendTimer();
+          return;
+        }
+        resendTimerSeconds -= 1;
+        if (resendTimerSeconds <= 0) {
+          stopResendTimer();
+          resendLink.disabled = false;
+          resendLink.textContent = 'Resend code';
+        } else {
+          resendLink.textContent = `Resend code in ${resendTimerSeconds}s`;
+        }
+      }, 1000);
+    };
+
+    resendLink.addEventListener('click', async () => {
+      if (resendLink.disabled) return;
+      if (isSendingCode || isVerifyingCode) return;
+      if (!currentPhone) return;
+      isSendingCode = true;
+      resendLink.disabled = true;
+      hideStatus();
+      try {
+        await authManager.startLogin({ phoneNumber: currentPhone });
+        showStatus(`New code texted to ${formatPhoneForDisplay(currentPhone)}.`, 'success');
+        clearCodeInputs();
+        codeInputs[0]?.focus();
+        startResendTimer();
+      } catch (error) {
+        showStatus(
+          `Failed to resend: ${error instanceof Error ? error.message : 'Unknown error'}`,
+          'error',
+        );
+        resendLink.disabled = false;
+        resendLink.textContent = 'Resend code';
+      } finally {
+        isSendingCode = false;
+        updateUI();
+      }
+    });
+
     // Helper function to get the full code from all inputs
     const getCode = (): string => {
       return codeInputs.map(input => input.value).join('');
@@ -1203,25 +1844,33 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     actionButton.textContent = 'Send Code';
     actionButton.disabled = isSendingCode || isVerifyingCode;
 
-    // Success message (hidden initially)
+    // Success message (hidden initially — text is replaced with channel-aware
+    // copy in the verify success branch before it becomes visible).
     const successMessage = document.createElement('div');
     successMessage.className = 'sunny-verification-flow__success';
     successMessage.style.display = 'none';
-    successMessage.textContent = '✓ Verification successful! You are now authenticated.';
+    successMessage.textContent = "All set — you're verified.";
 
     const updateUI = () => {
-      if (waitingForCode) {
+      if (verifiedAwaitingSend) {
+        // OTP succeeded, but the held pendingPrompt didn't reach the agent.
+        // Show a retry-send affordance. The phone row + OTP digit cells
+        // aren't relevant here (user is already verified) — hide both
+        // and just present the retry button alongside the error message
+        // already on screen.
+        actionButton.textContent = 'Retry sending';
+        codeGroup.style.display = 'none';
+        phoneRow.style.display = 'none';
+      } else if (waitingForCode) {
         actionButton.textContent = 'Verify Code';
         codeGroup.style.display = 'block';
-        emailInput.disabled = true;
-        phoneInput.disabled = true;
-        phoneRegionSelect.disabled = true;
+        phoneInput.setDisabled(true);
+        countryPicker.setDisabled(true);
       } else {
         actionButton.textContent = 'Send Code';
         codeGroup.style.display = 'none';
-        emailInput.disabled = isSendingCode;
-        phoneInput.disabled = isSendingCode;
-        phoneRegionSelect.disabled = isSendingCode;
+        phoneInput.setDisabled(isSendingCode);
+        countryPicker.setDisabled(isSendingCode);
       }
       codeInputs.forEach(input => {
         input.disabled = isVerifyingCode;
@@ -1239,24 +1888,121 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
       statusMessage.style.display = 'none';
     };
 
+    // Reused for both the initial post-OTP send and the "Retry sending"
+    // button in the verifiedAwaitingSend state. Keeping the logic in one
+    // place so the success/failure handling (persistedConversationId
+    // sync, error rollback into verifiedAwaitingSend) can't drift between
+    // the two entry points.
+    const trySendPostAuthMessage = async () => {
+      try {
+        // Small delay to allow migration events to be processed (they arrive before auth.upgraded)
+        await new Promise(resolve => setTimeout(resolve, 100));
+
+        const snap = client.getSnapshot();
+        const conversationId = snap.activeConversationId ?? snap.conversations[0]?.id;
+        if (pendingPrompt) {
+          // No `if (conversationId)` gate — sendMessage creates a new
+          // conversation when the id is omitted, which is exactly the
+          // case for a first-message auth-gated suggestion click.
+          const result = await client.sendMessage(
+            pendingPrompt,
+            conversationId ? { conversationId } : {},
+          );
+          // Hand the resolved conversation id back to the outer scope so
+          // persistedConversationId stays in sync. Without this, the
+          // user's next message would target a stale id (or none) and
+          // could spawn a second server conversation.
+          if (result?.conversationId) {
+            options?.onPendingPromptSent?.(result.conversationId);
+          }
+          // Successful send clears any prior retry-state from a failed
+          // delivery attempt and reveals the success message.
+          verifiedAwaitingSend = false;
+          successMessage.style.display = 'block';
+          form.style.display = 'none';
+          hideStatus();
+        } else if (conversationId) {
+          await client.sendMessage('{hidden_message}"auth_success"{hidden_message/}', {
+            conversationId,
+          });
+        }
+      } catch (error) {
+        if (pendingPrompt) {
+          // The held prompt is the user's first real message — if it
+          // didn't reach the agent, "you're verified" is half-true.
+          // Enter the verifiedAwaitingSend state: hide the success card,
+          // show the form (which under updateUI() will display only a
+          // "Retry sending" button — no inputs, no OTP digits), and
+          // surface the actual error inline. The action button will
+          // re-route through this same helper rather than restarting
+          // the OTP flow for an already-verified user.
+          verifiedAwaitingSend = true;
+          successMessage.style.display = 'none';
+          form.style.display = '';
+          isVerifyingCode = false;
+          updateUI();
+          showStatus(
+            `Verified, but I couldn't send your request: ${error instanceof Error ? error.message : 'Unknown error'}. Tap Retry sending to try again.`,
+            'error',
+          );
+        } else {
+          // auth_success hidden ping is non-critical; keep the prior
+          // log-and-continue behaviour.
+          console.warn('[VanillaChat] Failed to send post-auth message:', error);
+        }
+      }
+    };
+
     const handleSubmit = async () => {
       if (isSendingCode || isVerifyingCode) return;
 
       hideStatus();
 
-      if (!waitingForCode) {
-        // Start login flow
-        const email = emailInput.value.trim();
-        const phoneDigits = phoneInput.value.replace(/\D/g, '');
-        const selectedCode = phoneRegionSelect.value;
-        const phone = phoneDigits ? `+${selectedCode}${phoneDigits}` : '';
+      // verifiedAwaitingSend: OTP succeeded earlier but the held prompt
+      // failed to deliver. The action button now reads "Retry sending"
+      // and we route back through trySendPostAuthMessage instead of
+      // re-running the OTP flow for an already-verified user. Reuse
+      // isSendingCode as the in-flight guard so rapid double-clicks
+      // can't fire concurrent sendMessage calls (the guard at the top
+      // of handleSubmit already early-returns when isSendingCode is
+      // true). updateUI() disables the action button and inputs while
+      // the send is in flight; we restore both regardless of outcome.
+      if (verifiedAwaitingSend) {
+        isSendingCode = true;
+        updateUI();
+        try {
+          await trySendPostAuthMessage();
+        } finally {
+          isSendingCode = false;
+          updateUI();
+        }
+        return;
+      }
 
-        if (useEmail && !email) {
-          showStatus('Please enter your email', 'error');
+      if (!waitingForCode) {
+        // Start login flow — phone only.
+        const phoneDigits = phoneInput.getDigits();
+        const selectedIso = countryPicker.getIso();
+        // Normalize to E.164 via libphonenumber-js so countries with trunk
+        // prefixes (UK/DE/FR/IT/IN, etc.) get the leading 0 stripped
+        // correctly. Naive `+${callingCode}${digits}` concatenation produced
+        // invalid numbers for those locales and caused OTP delivery to fail.
+        let phone = '';
+        if (phoneDigits) {
+          try {
+            const parsed = parsePhoneNumberFromString(phoneDigits, selectedIso);
+            phone = parsed?.isValid() ? parsed.format('E.164') : '';
+          } catch {
+            phone = '';
+          }
+        }
+
+        if (!phoneDigits) {
+          showStatus('Please enter your phone number', 'error');
           return;
         }
-        if (!useEmail && !phoneDigits) {
-          showStatus('Please enter your phone number', 'error');
+        if (!phone) {
+          showStatus('That phone number doesn’t look quite right for the selected country. Mind double-checking?', 'error');
           return;
         }
 
@@ -1264,22 +2010,15 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
         updateUI();
 
         try {
-          if (useEmail) {
-            await authManager.startLogin({ email });
-            currentEmail = email;
-            currentPhone = null;
-            showStatus(`Verification code sent to ${email}`, 'success');
-          } else {
-            await authManager.startLogin({ phoneNumber: phone });
-            currentPhone = phone;
-            currentEmail = null;
-            showStatus(`Verification code sent to ${phone}`, 'success');
-          }
+          await authManager.startLogin({ phoneNumber: phone });
+          currentPhone = phone;
+          showStatus(`Verification code sent to ${phone}`, 'success');
           waitingForCode = true;
           isSendingCode = false;
           updateUI();
           clearCodeInputs();
           codeInputs[0].focus();
+          startResendTimer();
         } catch (error) {
           showStatus(`Failed to send code: ${error instanceof Error ? error.message : 'Unknown error'}`, 'error');
           isSendingCode = false;
@@ -1302,7 +2041,6 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
 
         try {
           await authManager.verifyCode({
-            email: currentEmail ?? undefined,
             phoneNumber: currentPhone ?? undefined,
             code,
           });
@@ -1313,28 +2051,19 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
             client.setIdTokenProvider(() => Promise.resolve(idToken));
           }
 
-          // Show success
+          successMessage.textContent = 'All set — your phone is verified.';
           successMessage.style.display = 'block';
           form.style.display = 'none';
           showStatus('', 'success');
+          stopResendTimer();
 
-          // Send hidden message to LLM indicating successful authentication
-          // Wait a brief moment for migration events to be processed if migrateHistory is enabled
-          try {
-            // Small delay to allow migration events to be processed (they arrive before auth.upgraded)
-            await new Promise(resolve => setTimeout(resolve, 100));
-
-            const snap = client.getSnapshot();
-            const conversationId = snap.activeConversationId ?? snap.conversations[0]?.id;
-            if (conversationId) {
-              await client.sendMessage('{hidden_message}"auth_success"{hidden_message/}', {
-                conversationId,
-              });
-            }
-          } catch (error) {
-            // Silently fail - hidden message is not critical for UI
-            console.warn('[VanillaChat] Failed to send auth success message:', error);
-          }
+          // Send the user's pending prompt (if any) or a hidden auth_success
+          // signal to the LLM. The pending-prompt path covers the case where
+          // the user clicked an auth-gated suggestion before authenticating —
+          // we held the prompt back, did OTP, and now deliver the actual user
+          // intent so the LLM responds to it directly instead of needing a
+          // second round-trip after `auth_success`.
+          await trySendPostAuthMessage();
 
           // Notify auth state change listeners
           authManager.onAuthStateChange(() => {
@@ -1351,14 +2080,180 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     form.addEventListener('submit', handleSubmit);
     actionButton.addEventListener('click', handleSubmit);
 
+    // "Use a different phone number" escape hatch — only visible once
+    // we've auto-sent a code from the agent-provided phone. Clicking
+    // reveals the normal input UI so the user can enter a different
+    // number.
+    const useDifferentLink = document.createElement('button');
+    useDifferentLink.type = 'button';
+    useDifferentLink.className = 'sunny-verification-flow__use-different';
+    useDifferentLink.textContent = 'Use a different phone number';
+    useDifferentLink.style.display = 'none';
+    useDifferentLink.addEventListener('click', () => {
+      // Common reset (state flags, code inputs, status, success banner,
+      // form visibility). The escape-hatch-specific bits — restoring the
+      // resend button copy, re-showing the phone row, clearing the
+      // entered digits — sit alongside.
+      resetToFreshInput();
+      resendLink.textContent = 'Resend code';
+      resendLink.disabled = true;
+      phoneRow.style.display = 'flex';
+      phoneInput.clear();
+    });
+
     form.appendChild(inputGroup);
     form.appendChild(codeGroup);
     form.appendChild(statusMessage);
     form.appendChild(actionButton);
+    form.appendChild(useDifferentLink);
 
     card.appendChild(form);
     card.appendChild(successMessage);
 
+    // Auto-send the code if the agent already supplied a phone number.
+    // Runs on next tick so the card is mounted before we fire the
+    // request. Phone-only since v0.0.62 — any `autoStart.email` is
+    // silently ignored upstream.
+    if (hasAutoStart && authManager && autoStartedPhone) {
+      phoneRow.style.display = 'none';
+      actionButton.style.display = 'none';
+      isSendingCode = true;
+      const displayTarget = formatPhoneForDisplay(autoStartedPhone);
+      showStatus(
+        `Sending a 6-digit code by text to ${displayTarget} now.`,
+        'info',
+      );
+      updateUI();
+
+      setTimeout(async () => {
+        try {
+          await authManager.startLogin({ phoneNumber: autoStartedPhone });
+          currentPhone = autoStartedPhone;
+          waitingForCode = true;
+          isSendingCode = false;
+          showStatus(
+            `Enter the 6-digit code we texted to ${displayTarget}.`,
+            'success',
+          );
+          actionButton.style.display = '';
+          useDifferentLink.style.display = 'inline-block';
+          updateUI();
+          clearCodeInputs();
+          codeInputs[0]?.focus();
+          startResendTimer();
+        } catch (error) {
+          // Auto-send failed — fall back to the manual input UI so the
+          // user can correct the number and retry.
+          isSendingCode = false;
+          phoneRow.style.display = 'flex';
+          actionButton.style.display = '';
+          showStatus(
+            `Failed to send code: ${error instanceof Error ? error.message : 'Unknown error'}`,
+            'error',
+          );
+          updateUI();
+        }
+      }, 0);
+    }
+
+    return card;
+  };
+
+  const createEmailConfirmCard = (email: string, client: SunnyAgentsClient): HTMLElement => {
+    const card = document.createElement('div');
+    card.className = 'sunny-email-confirm';
+
+    const label = document.createElement('div');
+    label.className = 'sunny-email-confirm__label';
+    label.textContent = 'Is this email correct?';
+
+    const emailDisplay = document.createElement('div');
+    emailDisplay.className = 'sunny-email-confirm__email';
+    emailDisplay.textContent = email;
+
+    const actions = document.createElement('div');
+    actions.className = 'sunny-email-confirm__actions';
+
+    const confirmBtn = document.createElement('button');
+    confirmBtn.type = 'button';
+    confirmBtn.className = 'sunny-email-confirm__confirm';
+    confirmBtn.textContent = "Yes, that's right";
+
+    const changeBtn = document.createElement('button');
+    changeBtn.type = 'button';
+    changeBtn.className = 'sunny-email-confirm__change';
+    changeBtn.textContent = 'Use a different email';
+
+    actions.appendChild(confirmBtn);
+    actions.appendChild(changeBtn);
+
+    const changeForm = document.createElement('form');
+    changeForm.className = 'sunny-email-confirm__change-form';
+    changeForm.style.display = 'none';
+    const newEmailInput = document.createElement('input');
+    newEmailInput.type = 'email';
+    newEmailInput.className = 'sunny-email-confirm__input';
+    newEmailInput.placeholder = 'Enter a different email';
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'submit';
+    saveBtn.className = 'sunny-email-confirm__save';
+    saveBtn.textContent = 'Save';
+    changeForm.appendChild(newEmailInput);
+    changeForm.appendChild(saveBtn);
+
+    const errorEl = document.createElement('div');
+    errorEl.className = 'sunny-email-confirm__error';
+    errorEl.style.display = 'none';
+
+    const successEl = document.createElement('div');
+    successEl.className = 'sunny-email-confirm__success';
+    successEl.style.display = 'none';
+
+    const sendHidden = async (payload: string) => {
+      try {
+        const snap = client.getSnapshot();
+        const conversationId = snap.activeConversationId ?? snap.conversations[0]?.id;
+        if (conversationId) {
+          await client.sendMessage(payload, { conversationId });
+        }
+      } catch (err) {
+        console.warn('[EmailConfirm] Failed to send hidden message:', err);
+      }
+    };
+
+    confirmBtn.addEventListener('click', async () => {
+      confirmBtn.disabled = true;
+      changeBtn.disabled = true;
+      actions.style.display = 'none';
+      successEl.textContent = `✓ Email confirmed: ${email}`;
+      successEl.style.display = 'block';
+      await sendHidden('{hidden_message}"email_confirmed"{/hidden_message}');
+    });
+
+    changeBtn.addEventListener('click', () => {
+      actions.style.display = 'none';
+      changeForm.style.display = 'flex';
+      newEmailInput.focus();
+    });
+
+    changeForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const newEmail = newEmailInput.value.trim();
+      if (!newEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail)) {
+        errorEl.textContent = 'Please enter a valid email address.';
+        errorEl.style.display = 'block';
+        return;
+      }
+      errorEl.style.display = 'none';
+      saveBtn.disabled = true;
+      newEmailInput.disabled = true;
+      changeForm.style.display = 'none';
+      successEl.textContent = `✓ Email updated: ${newEmail}`;
+      successEl.style.display = 'block';
+      await sendHidden(`{hidden_message}"email_updated:${newEmail}"{/hidden_message}`);
+    });
+
+    card.append(label, emailDisplay, actions, changeForm, errorEl, successEl);
     return card;
   };
 
@@ -1568,6 +2463,192 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     return cards;
   };
 
+  // ===========================================================================
+  // Location-grouped search artifact renderers (mcp-external PR #469).
+  //
+  // The flat `provider_search_results` shape rendered above iterates
+  // providers and surfaces each provider's closest location. The three new
+  // artifact types invert that — they're location-keyed, with matched
+  // providers nested underneath. We surface each location as one card and
+  // list the matched providers beneath the address. Same visual language
+  // (.sunny-provider-search-results__* CSS classes); call-site staggered
+  // animation works the same way.
+  // ===========================================================================
+
+  const formatProviderName = (p: NestedProvider): string => {
+    const parts = [p.first_name, p.last_name].filter(Boolean);
+    return parts.length ? parts.join(' ').trim() : 'Provider';
+  };
+
+  const computeInitials = (name: string): string => {
+    const tokens = name.split(/\s+/).filter(Boolean);
+    if (tokens.length >= 2) {
+      return `${tokens[0][0]}${tokens[tokens.length - 1][0]}`.toUpperCase();
+    }
+    if (tokens.length === 1) {
+      return tokens[0].slice(0, 2).toUpperCase();
+    }
+    return '?';
+  };
+
+  const formatLocationAddress = (loc: LocationGroup): string => {
+    if (loc.address) return loc.address;
+    const parts = [loc.address_line_1, loc.address_line_2, loc.city, loc.state, loc.zip].filter(Boolean);
+    return parts.join(', ');
+  };
+
+  /**
+   * Render one card per [`LocationGroup`]. Each card surfaces the office
+   * (name, address, distance) and lists the matched providers beneath as
+   * compact rows. Used by `location_search_results` and reused with a
+   * different header subtitle by `provider_name_search_results`.
+   */
+  const renderLocationGroupCard = (
+    group: LocationGroup,
+    options?: { subtitle?: string; partialMore?: number },
+  ): HTMLElement => {
+    const card = document.createElement('div');
+    card.className = 'sunny-provider-search-results__provider';
+
+    const content = document.createElement('div');
+    content.className = 'sunny-provider-search-results__provider-content';
+
+    // Avatar column — initials from location name when present, else first provider.
+    const avatarColumn = document.createElement('div');
+    avatarColumn.className = 'sunny-provider-search-results__provider-avatar-column';
+
+    const headerName = group.location_name?.trim() || (
+      group.providers[0] ? formatProviderName(group.providers[0]) : 'Location'
+    );
+    const avatar = document.createElement('div');
+    avatar.className = 'sunny-provider-search-results__provider-avatar';
+    avatar.textContent = computeInitials(headerName);
+    avatarColumn.appendChild(avatar);
+
+    if (group.distance_miles !== null && group.distance_miles !== undefined) {
+      const distanceDiv = document.createElement('div');
+      distanceDiv.className = 'sunny-provider-search-results__provider-distance';
+      distanceDiv.textContent = `${group.distance_miles.toFixed(1)} mi`;
+      avatarColumn.appendChild(distanceDiv);
+    }
+
+    content.appendChild(avatarColumn);
+
+    // Info column.
+    const infoColumn = document.createElement('div');
+    infoColumn.className = 'sunny-provider-search-results__provider-info-column';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'sunny-provider-search-results__provider-name';
+    nameEl.textContent = headerName;
+    infoColumn.appendChild(nameEl);
+
+    if (options?.subtitle) {
+      const subtitleEl = document.createElement('div');
+      subtitleEl.className = 'sunny-provider-search-results__provider-subtitle';
+      subtitleEl.textContent = options.subtitle;
+      infoColumn.appendChild(subtitleEl);
+    }
+
+    const address = formatLocationAddress(group);
+    if (address) {
+      const locationDiv = document.createElement('div');
+      locationDiv.className = 'sunny-provider-search-results__provider-location';
+      const locationNameEl = document.createElement('div');
+      locationNameEl.className = 'sunny-provider-search-results__location-name';
+      locationNameEl.textContent = address;
+      locationDiv.appendChild(locationNameEl);
+      infoColumn.appendChild(locationDiv);
+    }
+
+    // Matched providers list (rows beneath the address).
+    if (Array.isArray(group.providers) && group.providers.length > 0) {
+      const list = document.createElement('div');
+      list.className = 'sunny-provider-search-results__nested-providers';
+      group.providers.forEach((p) => {
+        const row = document.createElement('div');
+        row.className = 'sunny-provider-search-results__nested-provider-row';
+        const name = formatProviderName(p);
+        const specialty = (p.specialties && p.specialties[0]) || '';
+        row.textContent = specialty ? `${name} — ${specialty}` : name;
+        list.appendChild(row);
+      });
+      infoColumn.appendChild(list);
+    }
+
+    if (options?.partialMore && options.partialMore > 0) {
+      const more = document.createElement('div');
+      more.className = 'sunny-provider-search-results__partial-more';
+      more.textContent = `+${options.partialMore} more — ask to see the full roster.`;
+      infoColumn.appendChild(more);
+    }
+
+    content.appendChild(infoColumn);
+    card.appendChild(content);
+    return card;
+  };
+
+  const createLocationSearchResultsCard = (
+    data: LocationSearchResultsArtifact,
+  ): HTMLElement[] => {
+    if (!data || !Array.isArray(data.locations) || data.locations.length === 0) {
+      const errorCard = document.createElement('div');
+      errorCard.className = 'sunny-provider-search-results__error';
+      errorCard.textContent = 'No locations found';
+      return [errorCard];
+    }
+    return data.locations.map((loc) =>
+      renderLocationGroupCard(loc, {
+        subtitle: loc.providers.length === 1
+          ? '1 provider'
+          : `${loc.providers.length} providers`,
+      }),
+    );
+  };
+
+  const createProviderNameSearchResultsCard = (
+    data: ProviderNameSearchResultsArtifact,
+  ): HTMLElement[] => {
+    if (!data || !Array.isArray(data.locations) || data.locations.length === 0) {
+      const errorCard = document.createElement('div');
+      errorCard.className = 'sunny-provider-search-results__error';
+      errorCard.textContent = 'No providers found';
+      return [errorCard];
+    }
+    // For name search, the "headline" is the matched provider, not the
+    // location. Override the card header to show the provider's name and
+    // use the location name as the subtitle.
+    return data.locations.map((loc) => {
+      const matched = loc.providers[0];
+      const providerHeading = matched ? formatProviderName(matched) : (loc.location_name || 'Provider');
+      const officeSubtitle = loc.location_name || formatLocationAddress(loc);
+      const headlineGroup: LocationGroup = {
+        ...loc,
+        // Repackage so renderLocationGroupCard's title is the provider name.
+        location_name: providerHeading,
+      };
+      return renderLocationGroupCard(headlineGroup, { subtitle: officeSubtitle });
+    });
+  };
+
+  const createLocationDetailCard = (data: LocationDetailArtifact): HTMLElement => {
+    if (!data || !data.location) {
+      const errorCard = document.createElement('div');
+      errorCard.className = 'sunny-provider-search-results__error';
+      errorCard.textContent = 'Location detail unavailable';
+      return errorCard;
+    }
+    const subtitle = data.partial_results
+      ? `${data.returned_count} providers (more available — increase group_size for the full roster)`
+      : `${data.returned_count} provider${data.returned_count === 1 ? '' : 's'}`;
+    return renderLocationGroupCard(data.location, {
+      subtitle,
+      // We don't know the precise overflow count when partial_results=true;
+      // the heuristic "+more" line under the providers communicates that.
+      partialMore: data.partial_results ? 1 : 0,
+    });
+  };
+
   const renderProviderProfile = (card: HTMLElement, profile: ProviderCardViewModel) => {
     card.classList.remove('sunny-provider-card--loading', 'sunny-provider-card--error');
     card.innerHTML = '';
@@ -1699,39 +2780,58 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
   };
 
   const send = async () => {
+    if (isAssistantResponding) return;
     const text = modalInput.value.trim();
     if (!text) return;
+    // Clear input + render bubble + disable send before awaiting the network
+    // round-trip — otherwise the text sits in the input for 3-5s (auth-mode
+    // createConversation latency) and users spam-tap send. See appendOptimisticUserBubble.
+    modalInput.value = '';
+    modalSendBtn.disabled = true;
+    triggerSendBtn.disabled = true;
     setExpanded(true);
+    appendOptimisticUserBubble(text);
     try {
       const { conversationId } = await client.sendMessage(text, { conversationId: persistedConversationId });
       persistedConversationId = conversationId;
-      modalInput.value = '';
       render();
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Failed to send message';
       console.error('[VanillaChat] Error sending message:', errorMessage);
-      // Restore the text to the input so user can retry
+      // Restore the text to the input so user can retry, and re-enable send.
       modalInput.value = text;
+      modalSendBtn.disabled = false;
+      triggerSendBtn.disabled = false;
       throw error; // Re-throw so handleModalSendClick can show alert
     }
   };
 
   const sendInitialMessage = async (text: string) => {
+    if (isAssistantResponding) return;
     const trimmedText = text.trim();
     if (!trimmedText) return;
-    modalInput.value = trimmedText;
+    // Clear inputs + render bubble + disable send immediately. Without this,
+    // the message sits in modalInput for the createConversation round-trip and
+    // users mash send → duplicate user messages.
+    modalInput.value = '';
     triggerInput.value = '';
+    modalSendBtn.disabled = true;
+    triggerSendBtn.disabled = true;
+    suggestionButtons.forEach((btn) => { btn.disabled = true; });
     setExpanded(true);
+    appendOptimisticUserBubble(trimmedText);
     try {
       const { conversationId } = await client.sendMessage(trimmedText, { conversationId: persistedConversationId });
       persistedConversationId = conversationId;
-      modalInput.value = '';
       render();
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Failed to send message';
       console.error('[VanillaChat] Error sending message:', errorMessage);
       modalInput.value = trimmedText;
-      alert(`Failed to connect: ${errorMessage}\n\nMake sure the WebSocket server is running at the configured URL.`);
+      modalSendBtn.disabled = false;
+      triggerSendBtn.disabled = false;
+      suggestionButtons.forEach((btn) => { btn.disabled = false; });
+      alert(GENERIC_SEND_FAILURE_MESSAGE);
     }
   };
 
@@ -1741,7 +2841,7 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
     void send().catch((error) => {
       const errorMessage = error instanceof Error ? error.message : 'Failed to send message';
       console.error('[VanillaChat] Error sending message:', errorMessage);
-      alert(`Failed to connect: ${errorMessage}\n\nMake sure the WebSocket server is running at the configured URL.`);
+      alert(GENERIC_SEND_FAILURE_MESSAGE);
     });
   };
   modalSendBtn.addEventListener('click', handleModalSendClick);
@@ -1769,7 +2869,49 @@ export function attachSunnyChat(options: VanillaChatOptions): VanillaChatInstanc
 
   const suggestionClickHandlers = suggestionButtons.map((button) => {
     const prompt = button.dataset.suggestionPrompt ?? button.textContent ?? '';
+    const requiresAuth = button.dataset.suggestionRequiresAuth === 'true';
     const handleSuggestionClick = () => {
+      // Auth-gated suggestions: when the user is anonymous AND not
+      // passwordless-authenticated, render the verification card
+      // immediately and hold the prompt until verification succeeds. The
+      // post-auth path in createVerificationFlowComponent then sends the
+      // held prompt as the first real message. Hosts authenticated via
+      // the SDK's token-exchange path (`anonymous === false`) are already
+      // logged in and should fall through to the normal send — only
+      // checking passwordlessAuth would force them into the OTP flow
+      // unnecessarily. If neither auth mode is configured for an
+      // anonymous user, the verification card renders its own
+      // configuration-error message instead of silently sending the
+      // gated prompt anyway (which would defeat the whole gate).
+      const isHostAuthenticated =
+        !anonymous || (passwordlessAuth?.isAuthenticated() ?? false);
+      if (requiresAuth && !isHostAuthenticated) {
+        setExpanded(true);
+        appendOptimisticUserBubble(prompt);
+        const row = document.createElement('div');
+        row.className = 'sunny-chat__message sunny-chat__message--assistant';
+        const bubble = document.createElement('div');
+        bubble.className = 'sunny-chat__bubble';
+        bubble.appendChild(
+          createVerificationFlowComponent(
+            passwordlessAuth,
+            client,
+            config,
+            verificationPrefill,
+            undefined,
+            prompt,
+            {
+              onPendingPromptSent: (cid) => {
+                persistedConversationId = cid;
+              },
+            },
+          ),
+        );
+        row.appendChild(bubble);
+        messagesEl.appendChild(row);
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+        return;
+      }
       void sendInitialMessage(prompt);
     };
     button.addEventListener('click', handleSuggestionClick);
@@ -2032,6 +3174,112 @@ function ensureStyles() {
     height: 18px;
   }
 
+
+  /* Pinned ambient status: shimmer label + completion-bubble row. Bubbles
+     render in canonical chat-flow order and fill in any order as the agent
+     reports completed step ids — out-of-order completion (e.g. user gives
+     their group ID up front) just lights up the matching bubble. */
+  .sunny-chat__status {
+    padding: 40px 24px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--sunny-color-background);
+  }
+  .sunny-chat__status[hidden] {
+    display: none;
+  }
+  .sunny-chat__status-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sunny-chat__status-label {
+    font-size: 0.82em;
+    font-weight: 500;
+    background: linear-gradient(
+      90deg,
+      var(--sunny-color-muted-text) 0%,
+      var(--sunny-color-text) 50%,
+      var(--sunny-color-muted-text) 100%
+    );
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: sunny-chat-status-shimmer 2.6s linear infinite;
+  }
+  /* Even-spaced slot row. Each slot is a column (bubble on top, label
+     under it) and all slots flex equally, so the bubble row reads as
+     dots distributed across the full status-area width. */
+  .sunny-chat__status-bubbles {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 4px;
+    width: 100%;
+  }
+  .sunny-chat__status-slot {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .sunny-chat__status-bubble {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 1.5px solid var(--sunny-gray-300);
+    background: var(--sunny-color-background);
+    color: transparent;
+    transition: background 200ms ease, border-color 200ms ease, color 200ms ease, transform 200ms ease;
+    flex: 0 0 auto;
+  }
+  .sunny-chat__status-bubble svg {
+    width: 10px;
+    height: 10px;
+  }
+  .sunny-chat__status-bubble--done {
+    background: var(--sunny-color-primary);
+    border-color: var(--sunny-color-primary);
+    color: var(--sunny-color-on-primary, #fff);
+    animation: sunny-chat-status-bubble-pop 320ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .sunny-chat__status-slot-label {
+    font-size: 0.65em;
+    color: var(--sunny-color-muted-text);
+    text-align: center;
+    line-height: 1.15;
+    /* Truncate gracefully on extra-narrow viewports if the label can't
+       fit its slot — the bubble's title attribute still has the full
+       text on hover. */
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-height: 0.85em; /* reserve baseline so the row doesn't jump as labels appear */
+  }
+  @keyframes sunny-chat-status-shimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: -100% 0; }
+  }
+  @keyframes sunny-chat-status-bubble-pop {
+    0% { transform: scale(0.6); }
+    60% { transform: scale(1.18); }
+    100% { transform: scale(1); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .sunny-chat__status-label,
+    .sunny-chat__status-bubble--done {
+      animation: none;
+    }
+  }
+
   /* Messages Area */
   .sunny-chat__messages {
     flex: 1;
@@ -2238,6 +3486,20 @@ function ensureStyles() {
   .sunny-chat__suggestion-btn:focus-visible {
     outline: none;
     box-shadow: 0 0 0 4px var(--sunny-color-primary-ring);
+  }
+  .sunny-chat__suggestion-btn--primary {
+    background: var(--sunny-color-primary);
+    border-color: var(--sunny-color-primary);
+    color: #ffffff;
+    font-weight: 600;
+    padding: 11px 18px;
+    box-shadow: 0 6px 18px color-mix(in srgb, var(--sunny-color-primary) 35%, transparent);
+  }
+  .sunny-chat__suggestion-btn--primary:hover {
+    transform: translateY(-1px);
+    background: var(--sunny-color-primary-hover, var(--sunny-color-primary));
+    border-color: var(--sunny-color-primary-hover, var(--sunny-color-primary));
+    color: #ffffff;
   }
   .sunny-chat__branding {
     display: inline-flex;
@@ -2752,37 +4014,6 @@ function ensureStyles() {
     flex-direction: column;
     gap: 16px;
   }
-  .sunny-verification-flow__method-toggle {
-    display: flex;
-    gap: 8px;
-    margin-bottom: 4px;
-  }
-  .sunny-verification-flow__tab {
-    flex: 1;
-    padding: 8px 16px;
-    border: 1px solid var(--sunny-gray-300);
-    background: var(--sunny-color-background);
-    color: var(--sunny-gray-600);
-    border-radius: 8px 8px 0 0;
-    font-size: 1em;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background var(--sunny-transition-fast), border-color var(--sunny-transition-fast), color var(--sunny-transition-fast);
-    font-family: inherit;
-  }
-  .sunny-verification-flow__tab:hover {
-    background: var(--sunny-gray-100);
-    border-color: var(--sunny-gray-400);
-  }
-  .sunny-verification-flow__tab--active {
-    background: var(--sunny-color-primary);
-    color: #fff;
-    border-color: var(--sunny-color-primary);
-  }
-  .sunny-verification-flow__tab--active:hover {
-    background: var(--sunny-color-primary-hover);
-    border-color: var(--sunny-color-primary-hover);
-  }
   .sunny-verification-flow__input-group {
     display: flex;
     flex-direction: column;
@@ -2791,31 +4022,218 @@ function ensureStyles() {
   .sunny-verification-flow__phone-row {
     display: flex;
     gap: 8px;
+    align-items: stretch;
   }
-  .sunny-verification-flow__phone-region {
-    min-width: 140px;
-    padding: 12px 16px;
+
+  /* Country picker (replaces native <select>) */
+  .sunny-country-picker {
+    position: relative;
+    flex: 0 0 auto;
+  }
+  .sunny-country-picker__button {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 12px 10px;
     border: 1px solid var(--sunny-gray-300);
     border-radius: 8px;
-    font-size: 1.071em;
-    font-family: inherit;
     background: var(--sunny-color-background);
     color: var(--sunny-color-text);
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 1.071em;
+    line-height: 1;
     transition: border-color var(--sunny-transition-fast), box-shadow var(--sunny-transition-fast);
     outline: none;
-    cursor: pointer;
   }
-  .sunny-verification-flow__phone-region:focus {
+  .sunny-country-picker__button:focus-visible {
     border-color: var(--sunny-color-primary);
     box-shadow: 0 0 0 3px var(--sunny-color-primary-ring);
   }
-  .sunny-verification-flow__phone-region:disabled {
+  .sunny-country-picker__button:disabled {
     background: var(--sunny-gray-100);
     color: var(--sunny-gray-500);
     cursor: not-allowed;
   }
-  .sunny-verification-flow__phone-row .sunny-verification-flow__input {
-    flex: 1;
+  .sunny-country-picker__flag {
+    font-size: 1.2em;
+    line-height: 1;
+  }
+  .sunny-country-picker__chevron {
+    font-size: 0.65em;
+    color: var(--sunny-color-muted-text);
+    line-height: 1;
+  }
+  .sunny-country-picker__popover {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 20;
+    width: 280px;
+    max-width: calc(100vw - 48px);
+    background: var(--sunny-color-background);
+    border: 1px solid var(--sunny-gray-300);
+    border-radius: 10px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.12);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .sunny-country-picker__popover[hidden] {
+    display: none;
+  }
+  .sunny-country-picker__search {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    border: none;
+    border-bottom: 1px solid var(--sunny-gray-200);
+    font-family: inherit;
+    font-size: 0.92em;
+    background: var(--sunny-color-background);
+    color: var(--sunny-color-text);
+    outline: none;
+  }
+  .sunny-country-picker__list {
+    max-height: 240px;
+    overflow-y: auto;
+    padding: 4px 0;
+  }
+  .sunny-country-picker__row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border: none;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 0.92em;
+    color: var(--sunny-color-text);
+  }
+  .sunny-country-picker__row:hover,
+  .sunny-country-picker__row--focused {
+    background: var(--sunny-gray-100);
+  }
+  .sunny-country-picker__row--selected {
+    font-weight: 600;
+  }
+  .sunny-country-picker__row-flag {
+    font-size: 1.15em;
+    line-height: 1;
+    flex: 0 0 auto;
+  }
+  .sunny-country-picker__row-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    /* Allow long country names (e.g. "Saint Vincent and the Grenadines") to
+       wrap to a second line inside the popover. The whole point of this
+       picker is to surface the full name — truncating with ellipsis defeats
+       that. Rows grow vertically as needed. */
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.25;
+  }
+  .sunny-country-picker__row-code {
+    flex: 0 0 auto;
+    color: var(--sunny-color-muted-text);
+    font-variant-numeric: tabular-nums;
+  }
+  .sunny-country-picker__empty {
+    padding: 12px;
+    color: var(--sunny-color-muted-text);
+    text-align: center;
+    font-size: 0.9em;
+  }
+
+  /* Digit-bubble phone input (replaces single <input type="tel">) */
+  .sunny-digit-phone {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0; /* let the flex item shrink below content size on narrow */
+    display: flex;
+    align-items: center;
+    padding: 8px 12px;
+    border: 1px solid var(--sunny-gray-300);
+    border-radius: 8px;
+    background: var(--sunny-color-background);
+    cursor: text;
+    transition: border-color var(--sunny-transition-fast), box-shadow var(--sunny-transition-fast);
+    min-height: 44px;
+    overflow: hidden;
+  }
+  .sunny-digit-phone--focused {
+    border-color: var(--sunny-color-primary);
+    box-shadow: 0 0 0 3px var(--sunny-color-primary-ring);
+  }
+  .sunny-digit-phone__cells {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 1 1 auto;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .sunny-digit-phone__cells::-webkit-scrollbar {
+    display: none;
+  }
+  .sunny-digit-phone__cell {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 26px;
+    padding: 0 2px;
+    border-bottom: 2px solid var(--sunny-gray-300);
+    font-size: 1.05em;
+    font-variant-numeric: tabular-nums;
+    color: var(--sunny-color-text);
+    transition: border-color var(--sunny-transition-fast);
+  }
+  .sunny-digit-phone__cell--filled {
+    border-bottom-color: var(--sunny-color-primary);
+  }
+  .sunny-digit-phone__cell--active {
+    border-bottom-color: var(--sunny-color-primary);
+    animation: sunny-digit-phone-caret 1s ease-in-out infinite;
+  }
+  .sunny-digit-phone__cell--overflow {
+    border-bottom-color: var(--sunny-color-warning, #d97706);
+  }
+  .sunny-digit-phone__sep {
+    display: inline-flex;
+    align-items: flex-end;
+    height: 26px;
+    color: var(--sunny-color-muted-text);
+    font-size: 0.95em;
+    user-select: none;
+  }
+  .sunny-digit-phone__input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    border: none;
+    background: transparent;
+    cursor: text;
+    font-size: 16px; /* prevent iOS zoom */
+    color: transparent;
+    caret-color: transparent;
+  }
+  .sunny-digit-phone__input:disabled {
+    cursor: not-allowed;
+  }
+  @keyframes sunny-digit-phone-caret {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .sunny-digit-phone__cell--active {
+      animation: none;
+    }
   }
   .sunny-verification-flow__input {
     width: 100%;
@@ -2922,6 +4340,168 @@ function ensureStyles() {
   .sunny-verification-flow__button:disabled {
     opacity: 0.6;
     cursor: not-allowed;
+  }
+  .sunny-verification-flow__resend-row {
+    display: flex;
+    justify-content: center;
+    margin-top: 4px;
+  }
+  .sunny-verification-flow__resend {
+    background: transparent;
+    border: none;
+    padding: 4px 8px;
+    font-family: inherit;
+    font-size: 0.875em;
+    color: var(--sunny-color-primary);
+    cursor: pointer;
+  }
+  .sunny-verification-flow__resend:hover:not(:disabled) {
+    text-decoration: underline;
+  }
+  .sunny-verification-flow__resend:disabled {
+    color: var(--sunny-gray-500);
+    cursor: not-allowed;
+  }
+  .sunny-verification-flow__use-different {
+    align-self: center;
+    margin-top: 4px;
+    padding: 6px 4px;
+    background: transparent;
+    border: none;
+    color: var(--sunny-color-primary);
+    font-family: inherit;
+    font-size: 0.875em;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .sunny-verification-flow__use-different:hover {
+    opacity: 0.8;
+  }
+  .sunny-verification-flow__use-different:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .sunny-email-confirm {
+    padding: 16px;
+    background: var(--sunny-color-primary-card-bg);
+    border: 1px solid var(--sunny-color-primary-border);
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 8px;
+  }
+  .sunny-email-confirm__label {
+    font-size: 0.9em;
+    color: var(--sunny-color-muted-text);
+    font-weight: 500;
+  }
+  .sunny-email-confirm__email {
+    font-size: 1em;
+    font-weight: 600;
+    color: var(--sunny-color-text);
+    padding: 8px 12px;
+    background: var(--sunny-color-background);
+    border: 1px solid var(--sunny-gray-200);
+    border-radius: 8px;
+    word-break: break-all;
+  }
+  .sunny-email-confirm__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .sunny-email-confirm__confirm {
+    flex: 1;
+    min-width: 0;
+    padding: 10px 16px;
+    background: var(--sunny-color-primary);
+    color: #ffffff;
+    border: none;
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 0.9375em;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--sunny-transition-fast);
+  }
+  .sunny-email-confirm__confirm:hover:not(:disabled) {
+    background: var(--sunny-color-primary-hover);
+  }
+  .sunny-email-confirm__confirm:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+  .sunny-email-confirm__change {
+    flex: 1;
+    min-width: 0;
+    padding: 10px 16px;
+    background: transparent;
+    color: var(--sunny-color-primary);
+    border: 1px solid var(--sunny-color-primary-border);
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 0.9375em;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color var(--sunny-transition-fast);
+  }
+  .sunny-email-confirm__change:hover:not(:disabled) {
+    border-color: var(--sunny-color-primary-border-hover);
+  }
+  .sunny-email-confirm__change:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+  .sunny-email-confirm__change-form {
+    display: flex;
+    gap: 8px;
+  }
+  .sunny-email-confirm__input {
+    flex: 1;
+    padding: 10px 12px;
+    border: 1px solid var(--sunny-gray-300);
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 0.9375em;
+    background: var(--sunny-color-background);
+    color: var(--sunny-color-text);
+    outline: none;
+  }
+  .sunny-email-confirm__input:focus {
+    border-color: var(--sunny-color-primary);
+    box-shadow: 0 0 0 3px var(--sunny-color-primary-ring);
+  }
+  .sunny-email-confirm__save {
+    padding: 10px 16px;
+    background: var(--sunny-color-primary);
+    color: #ffffff;
+    border: none;
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 0.9375em;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .sunny-email-confirm__save:hover:not(:disabled) {
+    background: var(--sunny-color-primary-hover);
+  }
+  .sunny-email-confirm__save:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+  .sunny-email-confirm__error {
+    color: #dc2626;
+    font-size: 0.875em;
+  }
+  .sunny-email-confirm__success {
+    padding: 10px 12px;
+    background: var(--sunny-color-accent-bg);
+    border: 1px solid var(--sunny-color-accent);
+    border-radius: 8px;
+    color: #15803d;
+    font-size: 0.9375em;
+    font-weight: 500;
   }
   .sunny-verification-flow__success {
     padding: 16px;
@@ -3078,6 +4658,9 @@ function ensureStyles() {
     .sunny-chat__messages {
       padding: 16px;
     }
+    .sunny-verification-flow {
+      padding: 14px;
+    }
     .sunny-verification-flow__code-input {
       width: 36px;
       height: 44px;
@@ -3087,25 +4670,80 @@ function ensureStyles() {
     .sunny-verification-flow__code-inputs {
       gap: 6px;
     }
-    .sunny-verification-flow__phone-region {
-      min-width: 0;
-      width: 90px;
-      padding: 10px 8px;
-      font-size: 0.9em;
-    }
+    /* Phone row: country picker is fixed-content-width (flag + chevron);
+       phone field shrinks to fill remaining row. Both share a tight gap
+       so the whole row fits comfortably at 320px. */
     .sunny-verification-flow__phone-row {
       gap: 6px;
+      width: 100%;
+    }
+    .sunny-country-picker {
+      flex: 0 0 auto;
+    }
+    .sunny-country-picker__button {
+      padding: 10px 8px;
+      font-size: 0.95em;
+    }
+    .sunny-country-picker__popover {
+      width: min(280px, calc(100vw - 32px));
+    }
+    .sunny-digit-phone {
+      padding: 6px 8px;
+      min-width: 0;
+    }
+    .sunny-digit-phone__cells {
+      gap: 2px;
+    }
+    .sunny-digit-phone__cell {
+      min-width: 12px;
+      height: 22px;
+      padding: 0 1px;
+      font-size: 0.95em;
+    }
+    .sunny-digit-phone__sep {
+      height: 22px;
+      font-size: 0.85em;
     }
     .sunny-verification-flow__input {
       padding: 10px 12px;
       font-size: 1em;
     }
-    .sunny-verification-flow {
-      padding: 14px;
+    /* Progress bubbles row: keep evenly-spaced slots but tighten the gap
+       and shrink the labels so 8 slots fit on a phone width without
+       overflow. */
+    .sunny-chat__status {
+      padding: 32px 16px 6px;
+    }
+    .sunny-chat__status-bubbles {
+      gap: 2px;
+    }
+    .sunny-chat__status-slot-label {
+      font-size: 0.6em;
     }
     .sunny-chat__thinking-dot {
       width: 7px;
       height: 7px;
+    }
+  }
+  /* Extra-narrow phones (~320px). Drop the cell min-width and gap further
+     so a 10–11 digit mask plus the country button never overflow. */
+  @media (max-width: 360px) {
+    .sunny-digit-phone {
+      padding: 6px 6px;
+    }
+    .sunny-digit-phone__cells {
+      gap: 1px;
+    }
+    .sunny-digit-phone__cell {
+      min-width: 10px;
+      padding: 0;
+      font-size: 0.9em;
+    }
+    .sunny-digit-phone__sep {
+      font-size: 0.8em;
+    }
+    .sunny-country-picker__button {
+      padding: 10px 6px;
     }
   }
   `;
@@ -3153,13 +4791,145 @@ function formatArguments(value: unknown): string {
   }
 }
 
+/**
+ * Find the index of the first triple-backtick fence whose closing fence has
+ * not yet arrived in `text`. Returns -1 when every fence is closed.
+ */
+function findUnclosedTripleBacktick(text: string): number {
+  let cursor = 0;
+  while (cursor < text.length) {
+    const open = text.indexOf('```', cursor);
+    if (open === -1) return -1;
+    const close = text.indexOf('```', open + 3);
+    if (close === -1) return open;
+    cursor = close + 3;
+  }
+  return -1;
+}
+
 function splitArtifactSegments(text: string): ArtifactSegment[] {
   if (!text) return [];
+
+  // Defensive normalization. LLMs occasionally wrap artifact tags in markdown
+  // code fences (single or triple backticks) or hallucinate square brackets
+  // in place of curly braces. Unwrap and coerce *before* we look for tags so
+  // the raw JSON body never reaches the chat bubble.
+  //
+  // Implementation note: we deliberately use indexOf/split loops rather than
+  // regex with `\`+` quantifiers — patterns like /`+(\{tag\})`+/g exhibit
+  // polynomial backtracking on inputs with many runs of backticks (CodeQL
+  // js/polynomial-redos), and the input here is uncontrolled LLM text.
+  const ARTIFACT_TAG_NAMES = [
+    'scheduling_progress',
+    'verification_flow',
+    'email_confirm',
+    'doctor_profile',
+    'minimal_doctor_profile',
+    'expanded_doctor_profile',
+  ];
+  for (const name of ARTIFACT_TAG_NAMES) {
+    const openTag = `{${name}}`;
+    const closeTag = `{/${name}}`;
+    const openBracket = `[${name}]`;
+    const closeBracket = `[/${name}]`;
+    // Bracket-form coercion.
+    if (text.includes(openBracket)) text = text.split(openBracket).join(openTag);
+    if (text.includes(closeBracket)) text = text.split(closeBracket).join(closeTag);
+    // Backtick fence stripping — bounded fence sizes (1 or 3 backticks). We
+    // don't attempt to strip arbitrarily long backtick runs because such
+    // inputs are pathological and the matched-pair pass below will still
+    // truncate at the inner unclosed tag if anything slips through.
+    for (const fence of ['```', '`']) {
+      const wrappedOpen = `${fence}${openTag}${fence}`;
+      const wrappedClose = `${fence}${closeTag}${fence}`;
+      if (text.includes(wrappedOpen)) text = text.split(wrappedOpen).join(openTag);
+      if (text.includes(wrappedClose)) text = text.split(wrappedClose).join(closeTag);
+    }
+  }
+
+  // Streaming artifact tags (long JSON bodies like {scheduling_progress}) span
+  // multiple LLM tokens. Between the opening marker and the close arriving,
+  // the raw body would otherwise flash as plain text in the bubble. Truncate
+  // the text at the earliest unclosed opening so nothing renders until the
+  // close lands on a later chunk.
+  const ARTIFACT_TAG_PAIRS: [string, string][] = [
+    [EXPANDED_DOCTOR_PROFILE_START, EXPANDED_DOCTOR_PROFILE_END],
+    [MINIMAL_DOCTOR_PROFILE_START, MINIMAL_DOCTOR_PROFILE_END],
+    [DOCTOR_PROFILE_START, DOCTOR_PROFILE_END],
+    [VERIFICATION_FLOW_START, VERIFICATION_FLOW_END],
+    [SCHEDULING_PROGRESS_START, SCHEDULING_PROGRESS_END],
+    [EMAIL_CONFIRM_START, EMAIL_CONFIRM_END],
+  ];
+  let unclosedAt = text.length;
+  for (const [openTag, closeTag] of ARTIFACT_TAG_PAIRS) {
+    let pos = 0;
+    while (pos < text.length) {
+      const openIdx = text.indexOf(openTag, pos);
+      if (openIdx === -1) break;
+      const closeIdx = text.indexOf(closeTag, openIdx + openTag.length);
+      if (closeIdx === -1) {
+        if (openIdx < unclosedAt) unclosedAt = openIdx;
+        break;
+      }
+      pos = closeIdx + closeTag.length;
+    }
+  }
+
+  // The matched-pair pass above only hides text after a *complete* open tag.
+  // While the LLM is still typing the open tag itself (text ends in
+  // `{schedul`, `{verification_flo`, etc.) the partial tag would otherwise
+  // flash as raw text. Detect any trailing prefix of a known open tag and
+  // hide it too.
+  for (const [openTag] of ARTIFACT_TAG_PAIRS) {
+    const maxLen = Math.min(openTag.length - 1, text.length);
+    for (let len = maxLen; len >= 1; len--) {
+      if (text.endsWith(openTag.slice(0, len))) {
+        const cutAt = text.length - len;
+        if (cutAt < unclosedAt) unclosedAt = cutAt;
+        break;
+      }
+    }
+  }
+
+  // Triple-backtick code fences. When the LLM wraps an artifact body in a
+  // ```json fence, the raw fence + body would flash as code in the bubble
+  // before the artifact replaces it. Hide everything from an unclosed fence
+  // onward (and from any trailing prefix of a fence still being typed).
+  const fenceIdx = findUnclosedTripleBacktick(text);
+  if (fenceIdx !== -1 && fenceIdx < unclosedAt) unclosedAt = fenceIdx;
+  for (let len = 2; len >= 1; len--) {
+    if (text.endsWith('`'.repeat(len))) {
+      const cutAt = text.length - len;
+      if (cutAt < unclosedAt) unclosedAt = cutAt;
+      break;
+    }
+  }
+
+  if (unclosedAt < text.length) {
+    text = text.slice(0, unclosedAt);
+  }
+
+  // Strip *closed* triple-backtick code blocks — chat bubbles never
+  // legitimately render code. Skip any fence whose body contains a known
+  // artifact opener so the artifact path below still finds and renders
+  // the card. The LLM occasionally wraps artifact bodies in a ```json
+  // fence, in either the {tag}…{/tag} form or the raw `item_type`
+  // ChatArtifact JSON form (handled by the brace-walker below).
+  text = text.replace(/```[\s\S]*?```/g, (match) => {
+    if (ARTIFACT_TAG_PAIRS.some(([openTag]) => match.includes(openTag))) {
+      return match;
+    }
+    if (match.includes('"item_type"')) {
+      return match;
+    }
+    return '';
+  });
+
   const segments: ArtifactSegment[] = [];
   let cursor = 0;
 
   // Find all tag positions
-  type TagMatch = { type: 'expanded' | 'minimal' | 'legacy' | 'provider_search_results' | 'verification_flow'; start: number; end: number; data?: any; action?: string };
+  type TagMatch = { type: 'expanded' | 'minimal' | 'legacy' | 'provider_search_results' | 'location_search_results' | 'provider_name_search_results' | 'location_detail' | 'verification_flow' | 'scheduling_progress' | 'email_confirm'; start: number; end: number; data?: any; action?: string; phone?: string; email?: string };
   const tagMatches: TagMatch[] = [];
 
   // Find raw JSON doctor profile objects (ChatArtifact format with item_type: "doctor_profile")
@@ -3217,10 +4987,21 @@ function splitArtifactSegments(text: string): ArtifactSegment[] {
           // Extract item_content and create a legacy profile segment
           tagMatches.push({ type: 'legacy', start, end, data: artifact.item_content });
         }
-        // Check if it's a provider search results artifact
+        // Check if it's a provider search results artifact (legacy flat shape;
+        // emitted by asksunny + the removed mcp-external `search_providers` tool).
         else if (artifact && typeof artifact === 'object' && artifact.item_type === 'provider_search_results' && artifact.item_content) {
           // Extract item_content and create a provider search results segment
           tagMatches.push({ type: 'provider_search_results', start, end, data: artifact.item_content });
+        }
+        // mcp-external location-grouped variants (PR #469).
+        else if (artifact && typeof artifact === 'object' && artifact.item_type === 'location_search_results' && artifact.item_content) {
+          tagMatches.push({ type: 'location_search_results', start, end, data: artifact.item_content });
+        }
+        else if (artifact && typeof artifact === 'object' && artifact.item_type === 'provider_name_search_results' && artifact.item_content) {
+          tagMatches.push({ type: 'provider_name_search_results', start, end, data: artifact.item_content });
+        }
+        else if (artifact && typeof artifact === 'object' && artifact.item_type === 'location_detail' && artifact.item_content) {
+          tagMatches.push({ type: 'location_detail', start, end, data: artifact.item_content });
         }
       } catch {
         // Invalid JSON, skip
@@ -3292,12 +5073,91 @@ function splitArtifactSegments(text: string): ArtifactSegment[] {
     const contentStart = start + VERIFICATION_FLOW_START.length;
     const end = text.indexOf(VERIFICATION_FLOW_END, contentStart);
     if (end === -1) break;
-    // Extract content between tags (should be a quoted string like "init")
+    // Body is either a legacy quoted action string ("init") or a JSON object:
+    // {"phone":"+15555550123","email":"a@b.com","action":"init"}. If phone or
+    // email is present the modal skips the input step and auto-sends the code.
     const content = text.slice(contentStart, end).trim();
-    // Remove quotes if present
-    const action = content.replace(/^["']|["']$/g, '') || 'init';
-    tagMatches.push({ type: 'verification_flow', start, end: end + VERIFICATION_FLOW_END.length, action });
+    let action = 'init';
+    let phone: string | undefined;
+    let email: string | undefined;
+    try {
+      const parsed = JSON.parse(content);
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.action === 'string') action = parsed.action;
+        if (typeof parsed.phone === 'string' && parsed.phone.trim()) phone = parsed.phone.trim();
+        if (typeof parsed.email === 'string' && parsed.email.trim()) email = parsed.email.trim();
+      } else if (typeof parsed === 'string' && parsed) {
+        action = parsed;
+      }
+    } catch {
+      action = content.replace(/^["']|["']$/g, '') || 'init';
+    }
+    tagMatches.push({ type: 'verification_flow', start, end: end + VERIFICATION_FLOW_END.length, action, phone, email });
     verificationCursor = end + VERIFICATION_FLOW_END.length;
+  }
+
+  // Find scheduling progress tags. The tag span is *always* consumed (added
+  // to tagMatches) regardless of body shape — the SDK no longer renders a
+  // visible progress indicator from this artifact, and the only purpose of
+  // recognising it here is to keep the raw `{scheduling_progress}{...}` JSON
+  // body out of the chat bubble. Attempt JSON.parse for back-compat in case
+  // any consumer is reading `data`, but never gate consumption on it.
+  let progressCursor = 0;
+  while (progressCursor < text.length) {
+    const start = text.indexOf(SCHEDULING_PROGRESS_START, progressCursor);
+    if (start === -1) break;
+    const contentStart = start + SCHEDULING_PROGRESS_START.length;
+    const end = text.indexOf(SCHEDULING_PROGRESS_END, contentStart);
+    if (end === -1) break;
+    const body = text.slice(contentStart, end).trim();
+    let parsed: SchedulingProgressArtifact | null = null;
+    try {
+      const maybe = JSON.parse(body);
+      if (maybe && typeof maybe === 'object') {
+        parsed = maybe as SchedulingProgressArtifact;
+      }
+    } catch {
+      // Body wasn't valid JSON — fall through with null data. We still
+      // consume the span below so it doesn't leak as text.
+    }
+    tagMatches.push({
+      type: 'scheduling_progress',
+      start,
+      end: end + SCHEDULING_PROGRESS_END.length,
+      data: parsed,
+    });
+    progressCursor = end + SCHEDULING_PROGRESS_END.length;
+  }
+
+  // Find email confirm tags. Body is a JSON object with an "email" field.
+  // Used for the "And just to double-check, is your email X?" confirmation
+  // step — no email is sent, this is purely a yes/update prompt.
+  let emailConfirmCursor = 0;
+  while (emailConfirmCursor < text.length) {
+    const start = text.indexOf(EMAIL_CONFIRM_START, emailConfirmCursor);
+    if (start === -1) break;
+    const contentStart = start + EMAIL_CONFIRM_START.length;
+    const end = text.indexOf(EMAIL_CONFIRM_END, contentStart);
+    if (end === -1) break;
+    const body = text.slice(contentStart, end).trim();
+    let email: string | undefined;
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === 'object' && typeof parsed.email === 'string') {
+        email = parsed.email.trim();
+      }
+    } catch {
+      // Ignore malformed JSON — the tag span is still consumed below.
+    }
+    if (email) {
+      tagMatches.push({
+        type: 'email_confirm',
+        start,
+        end: end + EMAIL_CONFIRM_END.length,
+        email,
+      });
+    }
+    emailConfirmCursor = end + EMAIL_CONFIRM_END.length;
   }
 
   // Sort matches by position
@@ -3319,8 +5179,18 @@ function splitArtifactSegments(text: string): ArtifactSegment[] {
       segments.push({ type: 'legacy_profile', data: match.data });
     } else if (match.type === 'provider_search_results') {
       segments.push({ type: 'provider_search_results', data: match.data });
+    } else if (match.type === 'location_search_results') {
+      segments.push({ type: 'location_search_results', data: match.data });
+    } else if (match.type === 'provider_name_search_results') {
+      segments.push({ type: 'provider_name_search_results', data: match.data });
+    } else if (match.type === 'location_detail') {
+      segments.push({ type: 'location_detail', data: match.data });
     } else if (match.type === 'verification_flow') {
-      segments.push({ type: 'verification_flow', action: match.action || 'init' });
+      segments.push({ type: 'verification_flow', action: match.action || 'init', phone: match.phone, email: match.email });
+    } else if (match.type === 'scheduling_progress' && match.data) {
+      segments.push({ type: 'scheduling_progress', data: match.data });
+    } else if (match.type === 'email_confirm' && match.email) {
+      segments.push({ type: 'email_confirm', email: match.email });
     }
 
     cursor = match.end;
@@ -3329,6 +5199,32 @@ function splitArtifactSegments(text: string): ArtifactSegment[] {
   // Add remaining text
   if (cursor < text.length) {
     segments.push({ type: 'text', value: text.slice(cursor) });
+  }
+
+  // Final safety net: nuke any leftover line that mentions a known
+  // artifact tag name in a text segment. The structured parser handles
+  // canonical `{tag}...{/tag}` spans and the normalized backtick /
+  // square-bracket variants. But the LLM can hallucinate forms we
+  // don't predict — `[scheduling_progress: {flow: ...}]` (single span,
+  // payload inside square brackets, never closed), tag names appearing
+  // mid-sentence, partial fragments after a streaming reflow, etc.
+  // None of these tag names are anything a real user would type into
+  // a chat about dental appointments, so we bias toward over-stripping
+  // and drop the whole line. Collapses the gap so the message doesn't
+  // leave a visible vertical hole where the leak used to be.
+  // Derived from the canonical ARTIFACT_TAG_NAMES above so the two lists
+  // can't drift out of sync. Names contain only `[a-z_]`, so no regex
+  // escaping is needed.
+  const TAG_NAME_RE = new RegExp(`\\b(${ARTIFACT_TAG_NAMES.join('|')})\\b`, 'i');
+  for (const segment of segments) {
+    if (segment.type !== 'text') continue;
+    if (!TAG_NAME_RE.test(segment.value)) continue;
+    segment.value = segment.value
+      .split('\n')
+      .filter((line) => !TAG_NAME_RE.test(line))
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .replace(/^\s+|\s+$/g, '');
   }
 
   return segments;
