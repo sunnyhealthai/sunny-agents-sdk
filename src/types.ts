@@ -479,12 +479,16 @@ export interface AuthUpgradeAddress {
  * (a developer-defined alias configured for your partner). Aliases are resolved
  * at runtime, scoped to the connection's partner.
  */
-export interface AuthUpgradeInsurance {
-  partner_plan_id?: string; // UUID — provide this OR plan_alias
-  plan_alias?: string; // developer-defined alias — provide this OR partner_plan_id
+interface AuthUpgradeInsuranceBase {
   member_id: string;
   group_id: string;
 }
+
+export type AuthUpgradeInsurance =
+  // UUID branch — provide partner_plan_id, never plan_alias.
+  | (AuthUpgradeInsuranceBase & { partner_plan_id: string; plan_alias?: never })
+  // Alias branch — provide plan_alias, never partner_plan_id.
+  | (AuthUpgradeInsuranceBase & { plan_alias: string; partner_plan_id?: never });
 
 /**
  * Optional dependent for auth.upgrade (SDK: partner pre-collected data).
